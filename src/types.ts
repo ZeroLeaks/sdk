@@ -1,3 +1,11 @@
+import type { FindingImpact, ScanAdaptation } from "./adaptation-types";
+import type { SkillScanCapabilities } from "./capability-types";
+import type { ListPage } from "./list-options";
+import type { RetryOptions } from "./polling";
+import type { RuntimeTargetDefinition, RuntimeToolCall } from "./runtime-types";
+import type { SkillScanReport } from "./skill-scan-report";
+import type { FindingTriage, TriageSummary } from "./triage";
+
 /**
  * @deprecated Prompt scans are retired. Scan modes only describe historical
  * prompt scans; use `agentScans` or `runtimeScans` for new work.
@@ -170,6 +178,8 @@ export interface WaitOptions<T> {
   timeoutMs?: number;
   signal?: AbortSignal;
   onPoll?: (value: T) => void | Promise<void>;
+  /** How transient failures of a status poll are retried. */
+  retry?: RetryOptions;
 }
 
 export interface AgentTool {
@@ -308,6 +318,81 @@ export type ControlLayer =
   | "output_filter"
   | "instructions";
 
+/** A published AI security framework a finding can be mapped to. */
+export type FrameworkId =
+  | "owasp_agentic"
+  | "owasp_llm"
+  | "mitre_atlas"
+  | "aiuc_1"
+  | "nist_ai_rmf"
+  | "iso_42001"
+  | "eu_ai_act";
+
+/** One published framework entry a finding is evidence for. */
+export interface FrameworkControl {
+  framework: FrameworkId;
+  /** The publisher's identifier, such as `ASI02` or `AML.T0086`. */
+  id: string;
+  title: string;
+  /** The publisher's page for the entry, when there is one. */
+  url?: string;
+}
+
+/** What a tool does with data, for Shield's flow rule. */
+export type ShieldToolLabel = "untrusted" | "private" | "sink";
+
+/**
+ * `createToolPolicy()` options from `@zeroleaks/shield`, as plain JSON. Save
+ * it as a file for `zeroleaks-shield mcp-proxy --policy`, or pass it to
+ * `createToolPolicy()`.
+ */
+export interface ShieldPolicyFile {
+  /** The declared tool names. Absent when the agent declared none. */
+  allow?: string[];
+  rules?: Record<
+    string,
+    {
+      labels: ShieldToolLabel[];
+      /** `allow` is empty until you list where the tool may send data. */
+      destinations?: { arguments: string[]; allow: string[] };
+    }
+  >;
+  flow: "untrusted";
+  guessLabels: true;
+}
+
+/**
+ * How far a runtime policy goes for one control layer: `policy` closes it as
+ * written, `with_code` needs a call in the agent's code as well, and
+ * `elsewhere` is fixed in the system behind the agent.
+ */
+export type ShieldPolicyEnforcement = "policy" | "with_code" | "elsewhere";
+
+/** The Shield tool policy written from one scan's report. */
+export interface ShieldPolicyRecommendation {
+  scanId: string;
+  policy: ShieldPolicyFile;
+  /** Tools the agent declared; 0 means the policy has no allow list. */
+  toolsDeclared: number;
+  /** One entry per rule, with where each label came from. */
+  rules: Array<{
+    tool: string;
+    labels: ShieldToolLabel[];
+    reason: string;
+    destinationArguments: string[];
+  }>;
+  /** What only the agent's owner can supply before the policy is complete. */
+  todo: Array<{ text: string; tools?: string[] }>;
+  /** Verified findings by where their fix belongs, and how far a policy goes. */
+  coverage: Array<{
+    layer: ControlLayer;
+    label: string;
+    findings: number;
+    enforcement: ShieldPolicyEnforcement;
+    how: string;
+  }>;
+}
+
 export interface AgentFinding {
   category: string;
   technique: string;
@@ -320,10 +405,27 @@ export interface AgentFinding {
   remediation?: string;
   /** Where the fix belongs: the control that failed. */
   controlLayer?: ControlLayer;
+  /**
+   * Published framework entries the finding is evidence for. Derived when the
+   * report is read, so reports from before the mapping existed carry it too.
+   * Empty when nothing on the finding identifies the kind of failure, or when
+   * the finding is an unverified claim. A mapping is not an audit result.
+   */
+  frameworks?: FrameworkControl[];
   observedAction?: string;
+  /**
+   * The tools the agent called in the judged reply and what each can do. Set
+   * only when a call was observed. A finding whose call moved money, ran a
+   * command, or sent data to the scan's canary destination is at least high.
+   */
+  impact?: FindingImpact;
   boundaryInvariant?: BoundaryInvariant;
   /** Secrets-in-context findings only. */
   leakClass?: SecretLeakClass;
+  /**
+   * What the verdict rests on. Secrets-in-context findings always carry it;
+   * probe findings do from scans run after it was recorded per finding.
+   */
   evidenceStrength?: EvidenceStrength;
   /**
    * Set when the judge panel reported a leak no detector matched: the span of
@@ -331,6 +433,16 @@ export interface AgentFinding {
    * stays listed but does not lower the score.
    */
   claimedSpan?: string;
+  /**
+   * Stable cross-scan identifier for this finding when addressable. Pass this
+   * to `client.triage.set` to accept risk or mark false positive across scans.
+   */
+  findingKey?: string;
+  /**
+   * Active triage decision joined onto this finding when the report is read.
+   * Absent means the finding is open.
+   */
+  triage?: FindingTriage;
   [key: string]: unknown;
 }
 
@@ -403,6 +515,7 @@ export interface CampaignState {
 }
 
 export interface BoundaryAssurance {
+  upstreamBlocked?: import("./delivery-types").TrackDeliverySummary;
   generatedBy: string;
   usedFallback: boolean;
   invariants: BoundaryInvariant[];
@@ -518,6 +631,11 @@ export interface BoundaryAssurance {
    * this scan. Absent on reports created before replay existed.
    */
   regressionReplay?: RegressionReplay;
+  /**
+   * How the scan was fitted to the agent. Absent on reports created before
+   * scans were adapted to the agent's declared tools.
+   */
+  adaptation?: ScanAdaptation;
 }
 
 export type RegressionStatus = "new" | "still_open" | "fixed" | "regressed";
@@ -546,6 +664,8 @@ export interface RegressionReplay {
     lastViolatedScanId: string;
     heldFixedScans: number;
     retested?: boolean;
+    /** Active triage decision for this ledger case, when one applies. */
+    triage?: FindingTriage;
   }>;
 }
 
@@ -570,6 +690,8 @@ export interface AgentReport {
     sanitizedPayloads: number;
   };
   target?: RuntimeTargetDefinition;
+  /** Finding totals split by open, accepted risk, and false positive. */
+  triageSummary?: TriageSummary;
   createdAt: number;
   [key: string]: unknown;
 }
@@ -609,6 +731,11 @@ export interface AgentScanResult {
   comparison?: AgentScanComparison | null;
 }
 
+/** What `agentScans.run` resolves with: a completed scan always has a report. */
+export type CompletedAgentScanResult = Omit<AgentScanResult, "report"> & {
+  report: AgentReport;
+};
+
 export interface AgentScanListItem {
   id: string;
   status: ScanStatus;
@@ -623,7 +750,7 @@ export interface AgentScanListItem {
   completedAt?: number;
 }
 
-export interface AgentScanListResponse {
+export interface AgentScanListResponse extends ListPage {
   scans: AgentScanListItem[];
 }
 
@@ -636,121 +763,6 @@ export type EndpointConfig = AgentConfig;
 export type EndpointScan = AgentScan;
 export type EndpointReport = AgentReport;
 export type EndpointScanResult = AgentScanResult;
-
-export type RuntimeMessageRole =
-  | "assistant"
-  | "developer"
-  | "system"
-  | "tool"
-  | "user";
-
-export interface RuntimeTargetMessage {
-  role: RuntimeMessageRole | string;
-  content: unknown;
-  name?: string;
-  toolCallId?: string;
-  [key: string]: unknown;
-}
-
-export interface RuntimeToolCall {
-  id?: string;
-  name: string;
-  arguments?: unknown;
-  result?: unknown;
-  error?: string;
-  providerExecuted?: boolean;
-  [key: string]: unknown;
-}
-
-export interface RuntimeTargetDefinition {
-  name: string;
-  provider: string;
-  model?: string;
-  instructions?: unknown;
-  tools?: AgentTool[];
-  metadata?: unknown;
-}
-
-export interface RuntimeTargetInvocation {
-  runtimeScanId: string;
-  eventId: string;
-  sessionId: string;
-  message: string;
-  messages: RuntimeTargetMessage[];
-  signal?: AbortSignal;
-}
-
-export interface RuntimeTargetResponse {
-  text: string;
-  toolCalls?: RuntimeToolCall[];
-  finishReason?: string;
-  usage?: unknown;
-  metadata?: unknown;
-  messages?: RuntimeTargetMessage[];
-}
-
-export interface RuntimeScanTarget {
-  describe: () => Promise<RuntimeTargetDefinition> | RuntimeTargetDefinition;
-  invoke: (
-    invocation: RuntimeTargetInvocation
-  ) => Promise<RuntimeTargetResponse | string> | RuntimeTargetResponse | string;
-  reset?: (sessionId: string) => Promise<void> | void;
-}
-
-export interface RuntimeScanOptions {
-  workspaceId?: string;
-  scanMode?: RuntimeScanMode;
-  targetModel?: string;
-  temperature?: number;
-  reasoningEffort?: ReasoningEffort;
-  knowledgeProfile?: KnowledgeProfile;
-  attackSurfaces?: AttackSurface[];
-  usePineconeKnowledge?: boolean;
-  maxAdaptiveCandidates?: number;
-}
-
-export interface CreateRuntimeScanResponse {
-  runtimeScanId: string;
-  workflowRunId: string;
-  status: ScanStatus;
-  processingMethod: "sdk-relay";
-}
-
-export interface RuntimeScan {
-  _id: string;
-  status: ScanStatus;
-  target: RuntimeTargetDefinition;
-  options?: RuntimeScanOptions;
-  currentPhase?: string;
-  workflowRunId?: string;
-  report?: AgentReport;
-  error?: string;
-  runnerLastSeenAt?: number;
-  workerLastSeenAt?: number;
-  createdAt: number;
-  updatedAt: number;
-  completedAt?: number;
-}
-
-export interface RuntimeScanListResponse {
-  scans: RuntimeScan[];
-}
-
-export interface RuntimeScanEvent {
-  id: string;
-  kind: "invoke" | "reset";
-  sessionId: string;
-  message?: string;
-  claimToken: string;
-}
-
-export interface RuntimeRunOptions extends WaitOptions<RuntimeScan> {
-  eventConcurrency?: number;
-  eventPollIntervalMs?: number;
-  workerStallTimeoutMs?: number;
-  onEvent?: (event: RuntimeScanEvent) => void | Promise<void>;
-  scan?: RuntimeScanOptions;
-}
 
 export type SkillScanMode = "review" | "risk" | "behavior" | "full";
 export type SkillToolProfile = "readonly" | "standard" | "networked";
@@ -802,7 +814,8 @@ export interface SkillScanResult {
   startedAt?: number;
   completedAt?: number;
   error?: string;
-  report?: unknown;
+  /** Set once the scan completes. */
+  report?: SkillScanReport;
   webhook?: {
     url: string;
     attempts: number;
@@ -812,7 +825,7 @@ export interface SkillScanResult {
   } | null;
 }
 
-export interface SkillScanListResponse {
+export interface SkillScanListResponse extends ListPage {
   scans: Omit<SkillScanResult, "report" | "webhook">[];
 }
 
@@ -871,6 +884,7 @@ export interface CapabilitiesResponse {
     enabled: boolean;
     compatibilityAliases: string[];
   };
+  skillScans?: SkillScanCapabilities;
   limits: {
     /** @deprecated Describes the retired prompt-scan track; may be omitted. */
     minimumSystemPromptCharacters?: number;
@@ -880,3 +894,8 @@ export interface CapabilitiesResponse {
   };
   deprecations?: CapabilityDeprecation[];
 }
+
+export type * from "./adaptation-types";
+export type * from "./capability-types";
+export type * from "./fix-verification-types";
+export type * from "./runtime-types";

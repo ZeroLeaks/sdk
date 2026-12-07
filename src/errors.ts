@@ -25,10 +25,25 @@ export class ZeroLeaksError extends Error {
   }
 }
 
+/** `request`: one HTTP request ran past its timeout. `run`: a `wait()` or `run()` call ran past its overall `timeoutMs`. */
+export type ZeroLeaksTimeoutScope = "request" | "run";
+
 export class ZeroLeaksTimeoutError extends ZeroLeaksError {
-  constructor(message = "The ZeroLeaks request timed out", cause?: unknown) {
+  /**
+   * What timed out. `wait()` and `run()` retry a status poll that hits its
+   * request timeout, so they throw this error with scope `run` unless the
+   * retry budget runs out first.
+   */
+  readonly scope: ZeroLeaksTimeoutScope;
+
+  constructor(
+    message = "The ZeroLeaks request timed out",
+    cause?: unknown,
+    scope: ZeroLeaksTimeoutScope = "run"
+  ) {
     super(message, { code: "TIMEOUT", cause });
     this.name = "ZeroLeaksTimeoutError";
+    this.scope = scope;
   }
 }
 

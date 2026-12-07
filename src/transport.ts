@@ -1,3 +1,4 @@
+import { type ApiPath, resolveApiPath } from "./api-path";
 import type { ZeroLeaksOptions } from "./client";
 import {
   ZeroLeaksAbortError,
@@ -5,7 +6,7 @@ import {
   ZeroLeaksTimeoutError,
 } from "./errors";
 
-const SDK_VERSION = "0.5.0";
+const SDK_VERSION = "0.6.0";
 const DEFAULT_BASE_URL = "https://zeroleaks.ai";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const TRAILING_SLASH_REGEX = /\/$/;
@@ -135,15 +136,24 @@ export class Transport {
     }
   }
 
-  async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  async request<T>(
+    path: string | ApiPath,
+    options: RequestOptions = {}
+  ): Promise<T> {
     const method = options.method ?? "GET";
     const controller = new AbortController();
     const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
     const timeout = setTimeout(
-      () => controller.abort(new ZeroLeaksTimeoutError()),
+      () =>
+        controller.abort(
+          new ZeroLeaksTimeoutError(undefined, undefined, "request")
+        ),
       timeoutMs
     );
     const onAbort = () => controller.abort(options.signal?.reason);
+    if (options.signal?.aborted) {
+      onAbort();
+    }
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
@@ -164,7 +174,7 @@ export class Transport {
       }
 
       const response = await this.fetchImplementation(
-        `${this.baseUrl}${path}${buildQueryString(options.query)}`,
+        `${this.baseUrl}${resolveApiPath(path)}${buildQueryString(options.query)}`,
         {
           method,
           headers,
@@ -188,7 +198,7 @@ export class Transport {
         throw new ZeroLeaksAbortError(undefined, error);
       }
       if (controller.signal.aborted) {
-        throw new ZeroLeaksTimeoutError(undefined, error);
+        throw new ZeroLeaksTimeoutError(undefined, error, "request");
       }
       throw new ZeroLeaksError("Unable to reach the ZeroLeaks API", {
         code: "NETWORK_ERROR",

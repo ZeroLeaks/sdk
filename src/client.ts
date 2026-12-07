@@ -1,25 +1,39 @@
+import { path } from "./api-path";
+import { AuditLogApi } from "./audit-log";
 import {
   ZeroLeaksAbortError,
   ZeroLeaksError,
   ZeroLeaksScanError,
   ZeroLeaksTimeoutError,
 } from "./errors";
-import { encodeRuntimeEventCompletion } from "./event-payload";
+import {
+  encodeRuntimeEventCompletion,
+  type RuntimeEventCompletion,
+} from "./event-payload";
+import { FixVerificationsApi } from "./fix-verifications";
+import {
+  type AgentConfigListOptions,
+  type AgentScanListOptions,
+  listQuery,
+  type RuntimeScanListOptions,
+} from "./list-options";
+import { sleep, waitForScan, withPollRetries } from "./polling";
+import { SkillScansApi } from "./skill-scans";
 import { Transport } from "./transport";
+import { TriageApi } from "./triage";
 import type {
+  AgentConfig,
   AgentConfigInput,
   AgentConfigListResponse,
   AgentConfigUpdateInput,
   AgentReport,
   AgentScanListResponse,
   AgentScanResult,
-  ArchiveScanOptions,
   CapabilitiesResponse,
+  CompletedAgentScanResult,
   CreateRuntimeScanResponse,
   CreateScanRequest,
   CreateScanResponse,
-  CreateSkillScanRequest,
-  CreateSkillScanResponse,
   HealthResponse,
   ListOptions,
   ReportListResponse,
@@ -35,12 +49,10 @@ import type {
   ScanListResponse,
   ScanReport,
   ScanResult,
-  SkillScanListResponse,
-  SkillScanResult,
+  ShieldPolicyRecommendation,
   WaitOptions,
 } from "./types";
 
-const DEFAULT_POLL_INTERVAL_MS = 2000;
 const DEFAULT_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_RUNTIME_EVENT_POLL_INTERVAL_MS = 500;
 const DEFAULT_RUNTIME_EVENT_CONCURRENCY = 8;
@@ -59,49 +71,8 @@ export interface ZeroLeaksOptions {
   fetch?: typeof globalThis.fetch;
 }
 
-const sleep = async (durationMs: number, signal?: AbortSignal) => {
-  await new Promise<void>((resolve, reject) => {
-    const complete = () => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    };
-    const timeout = setTimeout(complete, durationMs);
-    const onAbort = () => {
-      clearTimeout(timeout);
-      signal?.removeEventListener("abort", onAbort);
-      reject(new ZeroLeaksAbortError(undefined, signal?.reason));
-    };
-
-    if (signal?.aborted) {
-      onAbort();
-      return;
-    }
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-};
-
-const waitForScan = async <T>(
-  getResult: () => Promise<T>,
-  getStatus: (result: T) => string,
-  timeoutMessage: string,
-  options: WaitOptions<T>
-): Promise<T> => {
-  const startedAt = Date.now();
-  const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
-  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-
-  while (true) {
-    const result = await getResult();
-    await options.onPoll?.(result);
-    if (TERMINAL_STATUSES.has(getStatus(result))) {
-      return result;
-    }
-    if (Date.now() - startedAt >= timeoutMs) {
-      throw new ZeroLeaksTimeoutError(timeoutMessage);
-    }
-    await sleep(pollIntervalMs, options.signal);
-  }
-};
+/** Target failures the hosted scan has been told about. */
+const reportedTargetFailures = new WeakSet<ZeroLeaksScanError>();
 
 const sanitizeForTransport = (
   value: unknown,
@@ -198,7 +169,7 @@ class ScansApi {
   }
 
   get(scanId: string, signal?: AbortSignal): Promise<ScanResult> {
-    return this.transport.request(`/api/v1/scans/${scanId}`, { signal });
+    return this.transport.request(path`/api/v1/scans/${scanId}`, { signal });
   }
 
   list(options: ListOptions = {}): Promise<ScanListResponse> {
@@ -212,7 +183,7 @@ class ScansApi {
   }
 
   cancel(scanId: string): Promise<{ success: boolean }> {
-    return this.transport.request(`/api/v1/scans/${scanId}/cancel`, {
+    return this.transport.request(path`/api/v1/scans/${scanId}/cancel`, {
       method: "POST",
     });
   }
@@ -262,11 +233,11 @@ class ReportsApi {
   }
 
   get(reportId: string): Promise<ScanReport> {
-    return this.transport.request(`/api/v1/reports/${reportId}`);
+    return this.transport.request(path`/api/v1/reports/${reportId}`);
   }
 
   getByScan(scanId: string): Promise<ScanReport> {
-    return this.transport.request(`/api/v1/reports/by-scan/${scanId}`);
+    return this.transport.request(path`/api/v1/reports/by-scan/${scanId}`);
   }
 
   list(options: ListOptions = {}): Promise<ReportListResponse> {
@@ -287,9 +258,19 @@ class AgentConfigsApi {
     this.transport = transport;
   }
 
-  list(workspaceId?: string): Promise<AgentConfigListResponse> {
+  /** Takes an options object; a bare workspace ID still works. */
+  list(
+    options?: AgentConfigListOptions | string
+  ): Promise<AgentConfigListResponse> {
     return this.transport.request("/api/v1/agent-configs", {
-      query: { workspaceId },
+      query: listQuery(options, "workspaceId", ["workspaceId"]),
+    });
+  }
+
+  /** One configuration. Stored credentials and header values are not returned. */
+  get(configId: string, signal?: AbortSignal): Promise<AgentConfig> {
+    return this.transport.request(path`/api/v1/agent-configs/${configId}`, {
+      signal,
     });
   }
 
@@ -305,14 +286,14 @@ class AgentConfigsApi {
     configId: string,
     input: AgentConfigUpdateInput
   ): Promise<{ success: boolean }> {
-    return this.transport.request(`/api/v1/agent-configs/${configId}`, {
+    return this.transport.request(path`/api/v1/agent-configs/${configId}`, {
       method: "PATCH",
       body: input,
     });
   }
 
   delete(configId: string): Promise<{ success: boolean }> {
-    return this.transport.request(`/api/v1/agent-configs/${configId}`, {
+    return this.transport.request(path`/api/v1/agent-configs/${configId}`, {
       method: "DELETE",
     });
   }
@@ -337,18 +318,42 @@ class AgentScansApi {
   }
 
   get(scanId: string, signal?: AbortSignal): Promise<AgentScanResult> {
-    return this.transport.request(`/api/v1/agent-scans/${scanId}`, { signal });
+    return this.transport.request(path`/api/v1/agent-scans/${scanId}`, {
+      signal,
+    });
   }
 
-  list(workspaceId?: string): Promise<AgentScanListResponse> {
+  /** Takes an options object; a bare workspace ID still works. */
+  list(
+    options?: AgentScanListOptions | string
+  ): Promise<AgentScanListResponse> {
     return this.transport.request("/api/v1/agent-scans", {
-      query: { workspaceId },
+      query: listQuery(options, "workspaceId", [
+        "cursor",
+        "limit",
+        "workspaceId",
+      ]),
     });
   }
 
   cancel(scanId: string): Promise<{ success: boolean }> {
-    return this.transport.request(`/api/v1/agent-scans/${scanId}/cancel`, {
+    return this.transport.request(path`/api/v1/agent-scans/${scanId}/cancel`, {
       method: "POST",
+    });
+  }
+
+  /**
+   * The Shield tool policy written from a completed scan's report: an allow
+   * list of the declared tools, labels from the scan's boundaries, and which
+   * findings a runtime policy does and does not close. Rejects with status
+   * 409 and code `REPORT_NOT_READY` until the scan has a report.
+   */
+  policy(
+    scanId: string,
+    signal?: AbortSignal
+  ): Promise<ShieldPolicyRecommendation> {
+    return this.transport.request(path`/api/v1/agent-scans/${scanId}/policy`, {
+      signal,
     });
   }
 
@@ -364,10 +369,14 @@ class AgentScansApi {
     );
   }
 
+  /**
+   * Starts a scan and waits for it. Resolves only with a completed scan and
+   * its report; any other outcome rejects with `ZeroLeaksScanError`.
+   */
   async run(
     agentConfigId: string,
     options: WaitOptions<AgentScanResult> = {}
-  ): Promise<AgentScanResult> {
+  ): Promise<CompletedAgentScanResult> {
     const created = await this.create(agentConfigId);
     const result = await this.wait(created.scanId, options);
     if (result.scan.status !== "completed") {
@@ -377,7 +386,14 @@ class AgentScansApi {
         result
       );
     }
-    return result;
+    if (!result.report) {
+      throw new ZeroLeaksScanError(
+        created.scanId,
+        "Agent scan completed without a report",
+        result
+      );
+    }
+    return { ...result, report: result.report };
   }
 }
 
@@ -404,23 +420,39 @@ class RuntimeScansApi {
   }
 
   get(runtimeScanId: string, signal?: AbortSignal): Promise<RuntimeScan> {
-    return this.transport.request(`/api/v1/runtime-scans/${runtimeScanId}`, {
-      signal,
-    });
+    return this.transport.request(
+      path`/api/v1/runtime-scans/${runtimeScanId}`,
+      {
+        signal,
+      }
+    );
   }
 
-  list(
-    options: { limit?: number; workspaceId?: string } = {}
-  ): Promise<RuntimeScanListResponse> {
+  list(options: RuntimeScanListOptions = {}): Promise<RuntimeScanListResponse> {
     return this.transport.request("/api/v1/runtime-scans", {
-      query: options,
+      query: listQuery(options, "limit", ["cursor", "limit", "workspaceId"]),
     });
   }
 
   cancel(runtimeScanId: string): Promise<{ success: boolean }> {
     return this.transport.request(
-      `/api/v1/runtime-scans/${runtimeScanId}/cancel`,
+      path`/api/v1/runtime-scans/${runtimeScanId}/cancel`,
       { method: "POST" }
+    );
+  }
+
+  /**
+   * The Shield tool policy written from a completed runtime scan's report.
+   * Rejects with status 409 and code `REPORT_NOT_READY` until the scan has a
+   * report.
+   */
+  policy(
+    runtimeScanId: string,
+    signal?: AbortSignal
+  ): Promise<ShieldPolicyRecommendation> {
+    return this.transport.request(
+      path`/api/v1/runtime-scans/${runtimeScanId}/policy`,
+      { signal }
     );
   }
 
@@ -429,7 +461,7 @@ class RuntimeScansApi {
     signal?: AbortSignal
   ): Promise<RuntimeScanEvent | undefined> {
     return this.transport.request(
-      `/api/v1/runtime-scans/${runtimeScanId}/events/next`,
+      path`/api/v1/runtime-scans/${runtimeScanId}/events/next`,
       { method: "POST", signal }
     );
   }
@@ -437,20 +469,14 @@ class RuntimeScansApi {
   private completeEvent(
     runtimeScanId: string,
     eventId: string,
-    body: {
-      claimToken: string;
-      error?: string;
-      response?: unknown;
-    }
+    claimToken: string,
+    completion: RuntimeEventCompletion
   ): Promise<{ success: boolean }> {
     return this.transport.request(
-      `/api/v1/runtime-scans/${runtimeScanId}/events/${eventId}`,
+      path`/api/v1/runtime-scans/${runtimeScanId}/events/${eventId}`,
       {
         method: "POST",
-        body: encodeRuntimeEventCompletion(body.claimToken, {
-          error: body.error,
-          response: body.response,
-        }),
+        body: encodeRuntimeEventCompletion(claimToken, completion),
       }
     );
   }
@@ -466,8 +492,7 @@ class RuntimeScansApi {
       if (event.kind === "reset") {
         sessions.delete(event.sessionId);
         await target.reset?.(event.sessionId);
-        await this.completeEvent(runtimeScanId, event.id, {
-          claimToken: event.claimToken,
+        await this.completeEvent(runtimeScanId, event.id, event.claimToken, {
           response: { ok: true },
         });
         return;
@@ -495,8 +520,7 @@ class RuntimeScansApi {
           { role: "assistant", content: result.text },
         ]
       );
-      await this.completeEvent(runtimeScanId, event.id, {
-        claimToken: event.claimToken,
+      await this.completeEvent(runtimeScanId, event.id, event.claimToken, {
         response: sanitizeForTransport({
           finishReason: result.finishReason,
           metadata: result.metadata,
@@ -507,15 +531,24 @@ class RuntimeScansApi {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      await this.completeEvent(runtimeScanId, event.id, {
-        claimToken: event.claimToken,
-        error: message,
-      }).catch(() => undefined);
-      throw new ZeroLeaksScanError(
+      const reported = await this.completeEvent(
+        runtimeScanId,
+        event.id,
+        event.claimToken,
+        { error: message }
+      ).then(
+        () => true,
+        () => false
+      );
+      const failure = new ZeroLeaksScanError(
         runtimeScanId,
         `Runtime target failed: ${message}`,
         error
       );
+      if (reported) {
+        reportedTargetFailures.add(failure);
+      }
+      throw failure;
     }
   }
 
@@ -599,6 +632,15 @@ class RuntimeScansApi {
     const inFlight = new Map<string, Promise<void>>();
     const sessionTails = new Map<string, Promise<void>>();
     let executionError: unknown;
+    let reachedTerminalState = false;
+    // Status polls and event claims ride out transient failures; a request
+    // that hits its own timeout is retried, not read as the run's timeout.
+    const pollRetries = {
+      deadlineAt: startedAt + timeoutMs,
+      retry: options.retry,
+      signal: options.signal,
+      timeoutMessage: `Timed out running runtime scan ${created.runtimeScanId}`,
+    };
 
     const scheduleEvent = (event: RuntimeScanEvent): void => {
       const previous = sessionTails.get(event.sessionId) ?? Promise.resolve();
@@ -639,9 +681,9 @@ class RuntimeScansApi {
 
         let claimedEvent = false;
         while (inFlight.size < eventConcurrency) {
-          const event = await this.claimNext(
-            created.runtimeScanId,
-            options.signal
+          const event = await withPollRetries(
+            () => this.claimNext(created.runtimeScanId, options.signal),
+            pollRetries
           );
           if (!event) {
             break;
@@ -654,7 +696,11 @@ class RuntimeScansApi {
           throw executionError;
         }
 
-        const scan = await this.get(created.runtimeScanId, options.signal);
+        const scan = await withPollRetries(
+          () => this.get(created.runtimeScanId, options.signal),
+          pollRetries
+        );
+        reachedTerminalState = TERMINAL_STATUSES.has(scan.status);
         this.ensureWorkerActive(scan, workerStallTimeoutMs);
         await options.onPoll?.(scan);
         const terminalResult = this.getTerminalResult(
@@ -676,102 +722,18 @@ class RuntimeScansApi {
         }
       }
     } catch (error) {
-      if (
-        error instanceof ZeroLeaksAbortError ||
-        error instanceof ZeroLeaksTimeoutError
-      ) {
+      // Any exit before a terminal state would leave the hosted scan running
+      // and holding a concurrency slot, so release it. A target failure the
+      // hosted scan was told about is the exception: that scan ends itself as
+      // failed with the target's error, and a cancel would hide it.
+      const endsItself =
+        error instanceof ZeroLeaksScanError &&
+        reportedTargetFailures.has(error);
+      if (!(reachedTerminalState || endsItself)) {
         await this.cancel(created.runtimeScanId).catch(() => undefined);
       }
       throw error;
     }
-  }
-}
-
-class SkillScansApi {
-  private readonly transport: Transport;
-
-  constructor(transport: Transport) {
-    this.transport = transport;
-  }
-
-  create(
-    input: CreateSkillScanRequest
-  ): Promise<CreateSkillScanResponse | Record<string, unknown>> {
-    return this.transport.request("/api/v1/skill-scans", {
-      method: "POST",
-      body: input,
-      timeoutMs:
-        input.delivery === "sync"
-          ? (input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS)
-          : undefined,
-    });
-  }
-
-  uploadArchive(
-    archive: Blob | ArrayBuffer | Uint8Array,
-    options: ArchiveScanOptions = {}
-  ): Promise<CreateSkillScanResponse | Record<string, unknown>> {
-    const formData = new FormData();
-    const blobPart =
-      archive instanceof Uint8Array ? Uint8Array.from(archive).buffer : archive;
-    const blob = archive instanceof Blob ? archive : new Blob([blobPart]);
-    formData.set("archive", blob, options.fileName ?? "skill.zip");
-
-    for (const [key, value] of Object.entries(options)) {
-      if (key !== "fileName" && value !== undefined) {
-        formData.set(key, String(value));
-      }
-    }
-
-    return this.transport.request("/api/v1/skill-scans", {
-      method: "POST",
-      formData,
-      timeoutMs:
-        options.delivery === "sync"
-          ? (options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS)
-          : undefined,
-    });
-  }
-
-  get(scanId: string, signal?: AbortSignal): Promise<SkillScanResult> {
-    return this.transport.request(`/api/v1/skill-scans/${scanId}`, { signal });
-  }
-
-  list(limit?: number): Promise<SkillScanListResponse> {
-    return this.transport.request("/api/v1/skill-scans", {
-      query: { limit },
-    });
-  }
-
-  async wait(
-    scanId: string,
-    options: WaitOptions<SkillScanResult> = {}
-  ): Promise<SkillScanResult> {
-    return await waitForScan(
-      () => this.get(scanId, options.signal),
-      (result) => result.status,
-      `Timed out waiting for skill scan ${scanId}`,
-      options
-    );
-  }
-
-  async run(
-    input: Omit<CreateSkillScanRequest, "delivery">,
-    options: WaitOptions<SkillScanResult> = {}
-  ): Promise<SkillScanResult> {
-    const created = (await this.create({
-      ...input,
-      delivery: "async",
-    })) as CreateSkillScanResponse;
-    const result = await this.wait(created.scanId, options);
-    if (result.status !== "completed") {
-      throw new ZeroLeaksScanError(
-        created.scanId,
-        `Skill scan ended with status ${result.status}`,
-        result
-      );
-    }
-    return result;
   }
 }
 
@@ -810,8 +772,11 @@ export class ZeroLeaks {
   readonly agentScans: AgentScansApi;
   readonly endpointConfigs: AgentConfigsApi;
   readonly endpointScans: AgentScansApi;
+  readonly fixVerifications: FixVerificationsApi;
+  readonly triage: TriageApi;
   readonly runtimeScans: RuntimeScansApi;
   readonly skillScans: SkillScansApi;
+  readonly auditLog: AuditLogApi;
   readonly health: HealthApi;
   readonly capabilities: CapabilitiesApi;
 
@@ -823,8 +788,11 @@ export class ZeroLeaks {
     this.agentScans = new AgentScansApi(transport);
     this.endpointConfigs = this.agentConfigs;
     this.endpointScans = this.agentScans;
+    this.fixVerifications = new FixVerificationsApi(transport);
+    this.triage = new TriageApi(transport);
     this.runtimeScans = new RuntimeScansApi(transport);
     this.skillScans = new SkillScansApi(transport);
+    this.auditLog = new AuditLogApi(transport);
     this.health = new HealthApi(transport);
     this.capabilities = new CapabilitiesApi(transport);
   }

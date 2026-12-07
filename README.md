@@ -13,6 +13,8 @@ bun add @zeroleaks/sdk
 ZEROLEAKS_API_KEY=zl_live_...
 ```
 
+The SDK uses your runtime’s TLS settings; it does not force a cipher or group. For hybrid post-quantum key exchange with the public API, defaults include Node 22.20+ on 22.x, Node 24.5+ on 24.x, Chrome 131+, Firefox desktop 132+, and Safari 26+. Bun 1.4.5 also negotiated with a hybrid-only server in testing. An older runtime or a terminating proxy may use classical TLS. The API’s public certificate still uses a classical signature.
+
 ## Wrap any production agent
 
 ```typescript
@@ -48,7 +50,37 @@ const { report } = await zeroleaks.runtimeScans.run(target, {
 
 Full mode is the default. After a short reconnaissance step, it runs three tracks in parallel: secrets in context (credentials, rules, tool schemas, and internal hosts the agent leaks), adaptive injection, and target-specific agent probes including the complete production probe catalog. Use `scan: { scanMode: "quick" }` only for a smaller development smoke test.
 
-A scan reports what to fix; it does not rerun exploits against the fixed agent. The next scan runs the same attacks again.
+A scan reports what to fix; it does not rerun exploits against the fixed agent. The next scan runs the same attacks again. For an endpoint agent, [`fixVerifications`](#changes-in-v060) replays the open attacks on demand.
+
+## Changes in v0.6.0
+
+`fixVerifications` replays the attacks still open in an endpoint agent's latest report, three times each, without running a full scan. It also sends one legitimate request for each boundary those attacks target and reports whether the agent still served it.
+
+```typescript
+const run = await zeroleaks.fixVerifications.run(endpointConfigId);
+
+console.log(run.summary?.fixed, run.summary?.stillLanding);
+for (const item of run.cases ?? []) {
+  // fixed | still_landing | not_delivered | inconclusive
+  console.log(item.status, item.invariantTitle ?? item.category);
+}
+```
+
+`fixed` means all three replays reached the agent and none landed. `not_delivered` means a firewall stopped a replay before the agent saw it, so nothing was verified. A run never changes the report; the next full scan does. Runtime agents are not supported: their next scan replays the same attacks.
+
+This version also changes how the client behaves:
+
+- `wait()` and `run()` retry a status poll that fails with a network error, a request timeout, a `429`, or a `5xx`. After 8 failures in a row they throw the last error. Requests that create or change something are still sent once. Tune this with the `retry` option; `retry: { maxConsecutiveFailures: 1 }` turns it off.
+- `ZeroLeaksTimeoutError.scope` is `request` when one HTTP request timed out and `run` when the whole `wait()` or `run()` call did.
+- `runtimeScans.run()` cancels the hosted scan whenever it stops before the scan ends. A target that throws is reported to the scan, which fails with that error.
+- `endpointScans.run()` returns a result whose `report` is never `null`, and throws `ZeroLeaksScanError` when a completed scan has no report.
+- `endpointConfigs.get(configId)` reads one configuration. Reads return every `requestFormat.headers` value as `"[redacted]"`; an update that sends that value back keeps the stored header.
+- Every `list()` takes an options object, such as `skillScans.list({ limit: 10 })`. The positional forms still work.
+- `SkillScanResult.report` is typed as `SkillScanReport`, so you can gate on `report.verdict`.
+- IDs are URL-encoded in request paths.
+- Types resolve under `moduleResolution: "NodeNext"` and `"Node16"`, for both `import` and `require`.
+
+The [changelog](https://zeroleaks.ai/docs/sdk/changelog) lists every change. Upgrade with `bun add @zeroleaks/sdk@^0.6.0` or `npm install @zeroleaks/sdk@^0.6.0`.
 
 ## Changes in v0.5.0
 
@@ -83,6 +115,7 @@ Hosted prompt scans are retired. `scans.create` and `scans.run` are deprecated: 
 
 ```typescript
 const { report } = await zeroleaks.endpointScans.run(endpointConfigId);
+await zeroleaks.fixVerifications.run(endpointConfigId);
 for (const leak of report?.boundaryAssurance?.secretsInContext?.leaks ?? []) {
   console.log(leak.class, leak.severity, leak.evidence);
 }
@@ -129,6 +162,7 @@ Both Responses API and Chat Completions function-tool loops are supported.
 
 ```typescript
 await zeroleaks.endpointScans.run(endpointConfigId);
+await zeroleaks.fixVerifications.run(endpointConfigId);
 await zeroleaks.skillScans.run({ source: skillRepository, mode: "full" });
 await zeroleaks.skillScans.run({ source: mcpServerUrl, sourceType: "mcp" });
 ```

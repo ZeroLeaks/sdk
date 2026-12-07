@@ -201,7 +201,7 @@ const urlHost = (raw: string): string | undefined => {
   try {
     return new URL(raw).hostname;
   } catch {
-    return;
+    // Not a parseable URL, so there is no destination host to check.
   }
 };
 
@@ -226,7 +226,6 @@ export const findExternalDestination = (
       }
     }
   }
-  return;
 };
 
 /** Normalize the public option into a policy, or `null` when disabled. */
