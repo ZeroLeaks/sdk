@@ -151,6 +151,7 @@ export {
   type RuntimeScanGateOptions,
   type RuntimeScanGateResult,
 } from "./runtime-gate";
+export type { ShieldReceiptPin } from "./shield-receipt";
 export type * from "./skill-scan-report";
 export type {
   FindingTriage,

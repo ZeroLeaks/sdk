@@ -24,7 +24,7 @@ const examples = {
   ],
   "fix-verification": [agentInput, verificationInputs, verificationInputs],
   index: [""],
-  "release-evidence": ["", "", "", "", "", ""],
+  "release-evidence": ["", "", "", "", "", "", ""],
   triage: [configInput, ""],
 };
 const typeScriptFence = /^```(?:typescript|ts)\r?\n([\s\S]*?)^```[ \t]*\r?$/gmu;
