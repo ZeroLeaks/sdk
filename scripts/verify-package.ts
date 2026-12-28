@@ -17,6 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { writeGuideExamples } from "./guide-examples";
 
 interface PackMetadata {
   filename: string;
@@ -74,7 +75,8 @@ const tsc = join(directory, "node_modules/typescript/bin/tsc");
 const compilerArgs = (
   resolution: "Bundler" | "NodeNext",
   skipLibCheck: boolean,
-  files: string[]
+  files: string[],
+  types = ""
 ): string[] => [
   tsc,
   "--noEmit",
@@ -86,7 +88,7 @@ const compilerArgs = (
   "--lib",
   "ES2022,DOM,DOM.Iterable",
   "--types",
-  "",
+  types,
   "--module",
   resolution === "Bundler" ? "ESNext" : "NodeNext",
   "--moduleResolution",
@@ -100,6 +102,15 @@ const rootTypes = `import {
   ZeroLeaks,
   ZeroLeaksScanError,
   evaluateAgentScanGate,
+  evaluateRuntimeScanGate,
+  evaluateWorkflowGate,
+  summarizeRemediationHistory,
+  summarizeWorkflowCoverage,
+  type RuntimeRelease,
+  type RuntimeScan,
+  type WorkflowGateInput,
+  type RemediationHistory,
+  type RemediationHistoryInput,
   formatAgentScanSarif,
   formatAgentScanJUnit,
   formatAgentScanMarkdown,
@@ -120,7 +131,7 @@ export const gate = async (): Promise<{
 }> => {
   const result: CompletedAgentScanResult = await client.agentScans.run("config");
   const report: AgentReport = result.report;
-  const evaluated = evaluateAgentScanGate(result);
+  const evaluated = evaluateAgentScanGate(result, { expectedControlRevision: "guard-2" });
   return {
     score: report.overallScore,
     verdict: evaluated.verdict,
@@ -129,6 +140,17 @@ export const gate = async (): Promise<{
     markdown: formatAgentScanMarkdown(evaluated),
   };
 };
+export const runtime = (scan: RuntimeScan, release: RuntimeRelease, workflows: WorkflowGateInput) => {
+  const workflowCount: number = evaluateWorkflowGate(workflows).decided;
+  const gated = evaluateRuntimeScanGate(scan, { expectedRelease: release, workflows, requirePolicy: true });
+  const coverage: number = summarizeWorkflowCoverage({
+    planned: [workflows],
+    observations: workflows.observations,
+  }).fullyDecidedShare;
+  return { workflowCount, result: gated.verdict, coverage };
+};
+export const remediation = (history: RemediationHistoryInput): RemediationHistory =>
+  summarizeRemediationHistory(history);
 export const verdict = (report: SkillScanReport): string => report.verdict;
 export const failed = (error: unknown): boolean =>
   error instanceof ZeroLeaksScanError;
@@ -159,6 +181,23 @@ const assertTypeErrors = async (
     `${label}: expected ${expected} TS2322 errors, got:\n${output || "(the files compiled)"}`
   );
 };
+
+/** Compile the same guide modules as the source test against the installed tarball. */
+async function verifyGuides(cwd: string) {
+  const { checked, files } = await writeGuideExamples(cwd);
+  await run(
+    "node",
+    [
+      ...compilerArgs("NodeNext", false, files, "node"),
+      "--typeRoots",
+      join(directory, "node_modules/@types"),
+    ],
+    cwd
+  );
+  console.info(
+    `${checked} TypeScript examples compile against the installed SDK.`
+  );
+}
 
 try {
   const packOutput = JSON.parse(
@@ -243,6 +282,16 @@ try {
   assert.equal(versionOutput, manifest.version);
   const helpOutput = await run(binPath, ["--help"], cwd);
   assert.ok(helpOutput.includes("zeroleaks-ci"));
+  for (const flag of [
+    "--expected-control-revision",
+    "--require-policy",
+    "--fail-on-open",
+  ]) {
+    assert.ok(
+      helpOutput.includes(flag),
+      `Missing gate option in packaged CLI: ${flag}`
+    );
+  }
   console.info("The installed zeroleaks-ci bin runs --version and --help.");
 
   const fixtures = [
@@ -270,6 +319,23 @@ try {
       1
     );
     console.info(`${label}: root types resolve and a type error is reported.`);
+  }
+
+  // Both examples use in-memory stores with no network or credentials.
+  for (const file of ["business-rules.ts", "execution-receipts.ts"]) {
+    await run(
+      "bun",
+      [join(cwd, "node_modules", manifest.name, "examples", file)],
+      cwd
+    );
+  }
+  console.info(
+    "The packaged reservation and execution receipt examples match their expected decisions."
+  );
+
+  // The SDK can also be published from a checkout without the platform docs.
+  if (process.argv.includes("--with-guides")) {
+    await verifyGuides(cwd);
   }
 
   // The adapters import types from their optional peers. The SDK's own

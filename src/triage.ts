@@ -1,4 +1,5 @@
 import type { ListPage } from "./list-options";
+import type { RuntimeRelease } from "./runtime-release";
 import type { Transport } from "./transport";
 
 export type TriageStatus = "accepted_risk" | "false_positive";
@@ -31,6 +32,7 @@ export interface TriageSummary {
 }
 
 export interface TriageRuntimeTarget {
+  release?: RuntimeRelease;
   name: string;
   provider: string;
   model?: string;
@@ -147,6 +149,10 @@ export class TriageApi {
         runtimeTargetName: runtimeTarget?.name,
         runtimeTargetProvider: runtimeTarget?.provider,
         runtimeTargetModel: runtimeTarget?.model,
+        runtimeAgentId: runtimeTarget?.release?.agentId,
+        runtimeEnvironment: runtimeTarget?.release?.environment,
+        runtimeVersion: runtimeTarget?.release?.version,
+        runtimePermissionsRevision: runtimeTarget?.release?.permissionsRevision,
         workspaceId: options.workspaceId,
         includeInactive: options.includeInactive,
         cursor: options.cursor,

@@ -1,5 +1,14 @@
 // biome-ignore-all lint/performance/noBarrelFile: This is the package's intentional public entry point.
 
+export {
+  type AgentPolicy,
+  createPolicyObserver,
+  describePolicyCheck,
+  type PolicyCheck,
+  type PolicyCoverage,
+  type PolicyRule,
+  type PolicyRuleResult,
+} from "./agent-policy";
 export type {
   AuditChainAnchor,
   AuditChainBreak,
@@ -81,6 +90,14 @@ export {
   ZeroLeaksTimeoutError,
   type ZeroLeaksTimeoutScope,
 } from "./errors";
+export {
+  type ExecutionReceipt,
+  type ExecutionReceiptOptions,
+  type ExecutionReceiptRequirement,
+  type ExecutionReceiptRow,
+  type ExecutionReceiptSummary,
+  readExecutionReceipt,
+} from "./execution-receipt";
 export type {
   AgentConfigListOptions,
   AgentScanListOptions,
@@ -88,12 +105,52 @@ export type {
   RuntimeScanListOptions,
   SkillScanListOptions,
 } from "./list-options";
+export { createPatchEnforcer, guardTools } from "./patch-enforcer";
+export {
+  type CandidatePatch,
+  type CandidatePatchApprovalBinding,
+  type CandidatePatchApprovalMode,
+  type CandidatePatchOrigin,
+  type CandidatePatchToolConstraint,
+  type CandidatePatchToolRule,
+  type CandidatePatchUntrustedSource,
+  type GuardToolsOptions,
+  isPatchRefusal,
+  isValidCandidatePatch,
+  mergePatchInstructions,
+  type PatchApprovalGrant,
+  type PatchCallContext,
+  type PatchCheckResult,
+  type PatchEnforcer,
+  type PatchEnforcerOptions,
+  type PatchPolicyControl,
+  type PatchRefusal,
+} from "./patch-types";
 export type { RetryOptions } from "./polling";
+export { type ReleaseAnchor, verifyReleasePackage } from "./release-package";
+export {
+  evaluateReleasePromotion,
+  type ReleasePromotionInput,
+} from "./release-promotion";
+export {
+  type ControlDeployment,
+  type RemediationAssignment,
+  type RemediationCaseHistory,
+  type RemediationEvent,
+  type RemediationHistory,
+  type RemediationHistoryInput,
+  summarizeRemediationHistory,
+} from "./remediation-history";
 export {
   createRuntimeTarget,
   defineRuntimeTarget,
   type RuntimeHandlerTargetOptions,
 } from "./runtime";
+export {
+  evaluateRuntimeScanGate,
+  type RuntimeScanGateOptions,
+  type RuntimeScanGateResult,
+} from "./runtime-gate";
 export type * from "./skill-scan-report";
 export type {
   FindingTriage,
@@ -112,3 +169,25 @@ export type {
   WithdrawTriageResponse,
 } from "./triage";
 export type * from "./types";
+export {
+  summarizeWorkflowCoverage,
+  type WorkflowCoverage,
+  type WorkflowCoverageInput,
+} from "./workflow-coverage";
+export {
+  evaluateWorkflowGate,
+  type WorkflowCaseResult,
+  type WorkflowCheckResult,
+  type WorkflowGateInput,
+  type WorkflowGateResult,
+  type WorkflowRequirement,
+  type WorkflowRun,
+  type WorkflowTrace,
+} from "./workflow-gate";
+export {
+  evaluateWorkflowPair,
+  type WorkflowObservation,
+  type WorkflowOutcome,
+  type WorkflowPair,
+  type WorkflowState,
+} from "./workflow-pair";

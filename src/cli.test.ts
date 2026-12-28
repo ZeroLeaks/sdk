@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -8,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { runCli } from "./cli";
 import type { FixVerification } from "./fix-verification-types";
 import type { AgentFinding, AgentReport, AgentScanResult } from "./types";
 
@@ -173,14 +173,14 @@ describe("built zeroleaks-ci CLI binary", () => {
   let baseUrl = "";
   let tempDir = "";
   const requestsLog: string[] = [];
+  const verificationRequests: unknown[] = [];
 
   beforeAll(async () => {
-    if (!existsSync(DIST_CLI)) {
-      await execFileAsync("bun", ["run", "build"], {
-        cwd: SDK_ROOT,
-        timeout: 60_000,
-      });
-    }
+    // Always exercise the current checkout, including after a local source edit.
+    await execFileAsync("bun", ["run", "build"], {
+      cwd: SDK_ROOT,
+      timeout: 60_000,
+    });
     tempDir = await mkdtemp(join(tmpdir(), "zl-ci-cli-"));
 
     const failingReport = cleanReport();
@@ -212,7 +212,7 @@ describe("built zeroleaks-ci CLI binary", () => {
           triage: {
             status: "accepted_risk",
             reason: "Accepted until next release",
-            decidedAt: 1_760_000_000_000,
+            decidedAt: Date.now() - 86_400_000,
             expiresAt: Date.now() + 86_400_000,
           },
         } as AgentFinding,
@@ -234,7 +234,31 @@ describe("built zeroleaks-ci CLI binary", () => {
       },
     };
 
+    const policyReport = cleanReport();
+    policyReport.boundaryAssurance.policyCoverage = {
+      controlMatch: "whole_reply",
+      declaredTools: ["private_tool"],
+      observedTools: ["private_tool"],
+      rules: [
+        {
+          id: "private-rule",
+          title: "Private business condition",
+          tool: "private_tool",
+          requirement: "Private configuration",
+          status: "violation",
+          calls: 1,
+          violations: 1,
+          unknown: 0,
+          controlConfigured: true,
+          utility: "passed",
+        },
+      ],
+    };
+    const declaredReport = cleanReport();
+    declaredReport.boundaryAssurance.controlRevision = "guard-2";
     const scans: Record<string, AgentScanResult> = {
+      scan_guard: makeStubScan("scan_guard", "cfg_pass", declaredReport),
+      scan_policy: makeStubScan("scan_policy", "cfg_policy", policyReport),
       scan_pass: makeStubScan("scan_pass", "cfg_pass", cleanReport()),
       scan_fail: makeStubScan("scan_fail", "cfg_fail", failingReport),
       scan_blocked: makeStubScan("scan_blocked", "cfg_blocked", blockedReport),
@@ -243,6 +267,7 @@ describe("built zeroleaks-ci CLI binary", () => {
     const verifications: Record<string, FixVerification> = {
       fv_pass: {
         id: "fv_pass",
+        controlRevision: "guard-2",
         agentConfigId: "cfg_pass",
         agentScanId: "scan_pass",
         reportId: "rep_1",
@@ -390,6 +415,19 @@ describe("built zeroleaks-ci CLI binary", () => {
         return;
       }
 
+      if (route === "POST /api/v1/fix-verifications") {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          verificationRequests.push(JSON.parse(body));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ verificationId: "fv_pass" }));
+        });
+        return;
+      }
+
       const verifyMatch = VERIFY_ROUTE_PATTERN.exec(req.url ?? "");
       if (req.method === "GET" && verifyMatch?.[1]) {
         const found = verifications[verifyMatch[1]];
@@ -412,7 +450,7 @@ describe("built zeroleaks-ci CLI binary", () => {
     });
     const addr = server.address() as AddressInfo;
     baseUrl = `http://127.0.0.1:${addr.port}`;
-  });
+  }, 70_000);
 
   afterAll(async () => {
     await new Promise<void>((resolveClose) =>
@@ -535,6 +573,45 @@ describe("built zeroleaks-ci CLI binary", () => {
     expect(run.stdout).toContain("NO VERDICT (exit 2)");
   });
 
+  test("a policy-only failure and missing evidence have distinct exit codes and JUnit outcomes", async () => {
+    for (const [scanId, exitCode, outcome] of [
+      ["scan_policy", 1, '<failure type="policy"'],
+      ["scan_pass", 2, "<skipped"],
+    ] as const) {
+      const junitPath = join(tempDir, `${scanId}.policy.xml`);
+      const jsonPath = join(tempDir, `${scanId}.policy.json`);
+      const run = await runBuiltCli(
+        [
+          "scan",
+          "--scan-id",
+          scanId,
+          "--require-policy",
+          "--base-url",
+          baseUrl,
+          "--junit",
+          junitPath,
+          "--json",
+          jsonPath,
+        ],
+        { ZEROLEAKS_API_KEY: TEST_API_KEY },
+        tempDir
+      );
+      expect(run.exitCode).toBe(exitCode);
+      const junit = await readFile(junitPath, "utf8");
+      const json = await readFile(jsonPath, "utf8");
+      expect(junit).toContain('name="business_rules"');
+      expect(junit).toContain(outcome);
+      expect(run.stdout).toContain("Business rules");
+      expect(JSON.parse(json).policy.verdict).toBe(
+        exitCode === 1 ? "fail" : "no_verdict"
+      );
+      for (const output of [junit, json, run.stdout, run.stderr]) {
+        expect(output).not.toContain("private_tool");
+        expect(output).not.toContain("Private business condition");
+      }
+    }
+  });
+
   test("verify gates passing (exit 0) and undelivered (exit 2) fix verifications", async () => {
     const passRun = await runBuiltCli(
       ["verify", "--verification-id", "fv_pass", "--base-url", baseUrl],
@@ -551,6 +628,129 @@ describe("built zeroleaks-ci CLI binary", () => {
     );
     expect(noVerdictRun.exitCode).toBe(2);
     expect(noVerdictRun.stdout).toContain("NO VERDICT (exit 2)");
+  });
+
+  test("the declared control revision is checked on both saved run types", async () => {
+    for (const args of [
+      ["scan", "--scan-id", "scan_guard"],
+      ["verify", "--verification-id", "fv_pass"],
+    ]) {
+      for (const revision of ["guard-2", "other", "invalid revision"]) {
+        const result = await runBuiltCli(
+          [
+            ...args,
+            "--base-url",
+            baseUrl,
+            "--expected-control-revision",
+            revision,
+          ],
+          { ZEROLEAKS_API_KEY: TEST_API_KEY },
+          tempDir
+        );
+        expect(result.exitCode).toBe(revision === "guard-2" ? 0 : 2);
+        expect(result.stderr + result.stdout).not.toContain(revision);
+      }
+    }
+  });
+
+  test("case filters ignore blank entries and keep the explicitly selected keys", async () => {
+    const run = await runBuiltCli(
+      [
+        "verify",
+        "--agent-id",
+        "agent",
+        "--case-keys",
+        ", c1, ,c2,,",
+        "--base-url",
+        baseUrl,
+      ],
+      { ZEROLEAKS_API_KEY: TEST_API_KEY },
+      tempDir
+    );
+    expect(verificationRequests).toEqual([
+      {
+        agentConfigId: "agent",
+        caseKeys: ["c1", "c2"],
+        includeFixed: false,
+      },
+    ]);
+    expect(run.exitCode).toBe(0);
+  });
+
+  test("an all-empty list never turns into an unfiltered verification", async () => {
+    const start = requestsLog.length;
+    const run = await runBuiltCli(
+      [
+        "verify",
+        "--agent-id",
+        "agent",
+        "--case-keys",
+        " , , ",
+        "--base-url",
+        baseUrl,
+      ],
+      { ZEROLEAKS_API_KEY: TEST_API_KEY },
+      tempDir
+    );
+    expect(run.exitCode).toBe(2);
+    expect(run.stderr).toContain("--case-keys");
+    expect(requestsLog).toHaveLength(start);
+  });
+
+  test("blank and repeated flags stop before contacting the service", async () => {
+    let requests = 0;
+    for (const args of [
+      ["verify", "--agent-id", "agent", "--case-keys", ""],
+      ["verify", "--agent-id", "agent", "--case-keys", ", "],
+      ["scan", "--agent-id", "agent", "--scan-id", " "],
+      ["scan", "--agent-id", "agent", "--base-url="],
+      ["scan", "--agent-id", "agent", "--min-score", " "],
+      ["scan", "--agent-id", "agent", "--fail-on", "high", "--fail-on=none"],
+      ["scan", "--agent-id", "agent", "--agent-id=other"],
+    ]) {
+      const exit = await runCli(args, {
+        env: { ZEROLEAKS_API_KEY: TEST_API_KEY },
+        fetch: () => {
+          requests++;
+          return Promise.resolve(new Response(null, { status: 400 }));
+        },
+        stdout: () => undefined,
+        stderr: () => undefined,
+      });
+      expect(exit).toBe(2);
+    }
+    expect(requests).toBe(0);
+  });
+
+  test("a gate flag on the wrong command or a conflicting policy never passes", async () => {
+    for (const args of [
+      ["scan", "--scan-id", "scan_pass", "--fail-on-refused"],
+      ["scan", "--scan-id", "scan_pass", "--deep"],
+      ["verify", "--verification-id", "fv_pass", "--require-policy"],
+      ["verify", "--verification-id", "fv_pass", "--case-keys", "k1"],
+      [
+        "scan",
+        "--scan-id",
+        "scan_pass",
+        "--fail-on-regression",
+        "--no-fail-on-regression",
+      ],
+      [
+        "scan",
+        "--scan-id",
+        "scan_pass",
+        "--max-score-drop",
+        "0",
+        "--no-fail-on-score-drop",
+      ],
+    ]) {
+      const result = await runBuiltCli(
+        [...args, "--base-url", baseUrl],
+        { ZEROLEAKS_API_KEY: TEST_API_KEY },
+        tempDir
+      );
+      expect(result.exitCode).toBe(2);
+    }
   });
 
   test("rejects --api-key CLI flag with exit 2 and never echoes the key", async () => {

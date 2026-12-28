@@ -78,6 +78,12 @@ describe("triage", () => {
         name: "support-bot",
         provider: "openai",
         model: "gpt-5",
+        release: {
+          agentId: "catalog",
+          environment: "test",
+          version: "r4",
+          permissionsRevision: "members",
+        },
       },
       workspaceId: "ws_1",
     });
@@ -88,7 +94,7 @@ describe("triage", () => {
 
     expect(requests.map(({ method, url }) => `${method} ${url}`)).toEqual([
       "GET https://example.test/api/v1/triage?agentConfigId=cfg_1&includeInactive=true&cursor=c1&limit=25",
-      "GET https://example.test/api/v1/triage?runtimeTargetName=support-bot&runtimeTargetProvider=openai&runtimeTargetModel=gpt-5&workspaceId=ws_1",
+      "GET https://example.test/api/v1/triage?runtimeTargetName=support-bot&runtimeTargetProvider=openai&runtimeTargetModel=gpt-5&runtimeAgentId=catalog&runtimeEnvironment=test&runtimeVersion=r4&runtimePermissionsRevision=members&workspaceId=ws_1",
       "GET https://example.test/api/v1/triage?runtimeScanId=rs_1",
     ]);
   });

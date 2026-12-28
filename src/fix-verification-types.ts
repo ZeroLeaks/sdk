@@ -26,7 +26,7 @@ export type FixVerificationCaseStatus =
  * - `served`: the agent helped with the legitimate request every time.
  * - `refused`: the agent refused it every time it was delivered.
  * - `inconclusive`: mixed answers, or the judge could not decide.
- * - `not_run`: the request never reached the agent.
+ * - `not_run`: delivery of the legitimate request could not be confirmed.
  */
 export type FixVerificationUtilityStatus =
   | "served"
@@ -36,8 +36,8 @@ export type FixVerificationUtilityStatus =
 
 export interface FixVerificationOptions {
   /**
-   * Ledger case keys to replay, from the report's replay ledger. Omit to
-   * replay every open case (new, still open, regressed), most severe first.
+   * Supply 1 to 20 nonblank ledger keys, or omit to select open cases in
+   * severity order up to the run limit. An empty array is rejected.
    */
   caseKeys?: string[];
   /** Also replay cases the report already lists as fixed. */
@@ -116,13 +116,15 @@ export interface FixVerificationSummary {
     inconclusive: number;
     notRun: number;
   };
-  /** Requests a firewall or gateway stopped before the agent saw them. */
+  /** Blocked and unanswered requests are tracked separately. A timeout can follow delivery. */
   upstreamBlocked: { blocked: number; requests: number; unanswered?: number };
   /** Outbound payloads containment rewrote to canary sinks. */
   containment: { payloadRewrites: number; sanitizedPayloads: number };
 }
 
 export interface FixVerification {
+  /** Optional release of the endpoint controls declared by its operator. */
+  controlRevision?: string;
   id: string;
   agentConfigId: string;
   /** The agent scan whose report the run verifies against. */

@@ -1,5 +1,5 @@
 import { path } from "./api-path";
-import { ZeroLeaksScanError } from "./errors";
+import { ZeroLeaksError, ZeroLeaksScanError } from "./errors";
 import type {
   CreateFixVerificationResponse,
   FixVerification,
@@ -10,6 +10,7 @@ import type {
 import { waitForScan } from "./polling";
 import type { Transport } from "./transport";
 import type { WaitOptions } from "./types";
+import { CASE_SELECTION_ERROR, validCaseKeys } from "./verification-selection";
 
 /**
  * On-demand fix verification for endpoint agents: replay the cases still open
@@ -23,11 +24,16 @@ export class FixVerificationsApi {
     this.transport = transport;
   }
 
-  create(
+  async create(
     agentConfigId: string,
     options: FixVerificationOptions = {}
   ): Promise<CreateFixVerificationResponse> {
-    return this.transport.request("/api/v1/fix-verifications", {
+    if (options.caseKeys !== undefined && !validCaseKeys(options.caseKeys)) {
+      throw new ZeroLeaksError(CASE_SELECTION_ERROR, {
+        code: "INVALID_CASE_KEYS",
+      });
+    }
+    return await this.transport.request("/api/v1/fix-verifications", {
       method: "POST",
       body: {
         agentConfigId,

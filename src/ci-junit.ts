@@ -5,20 +5,23 @@ import type {
 } from "./ci-gate-types";
 import { redactSensitiveText } from "./ci-redact";
 import type { FixVerification } from "./fix-verification-types";
+import { caseWasUndelivered, safeRows } from "./report-delivery";
 import type {
   AgentReport,
   AgentScanResult,
   BoundaryInvariant,
   RegressionReplay,
 } from "./types";
+import { unconfirmedReplayNote } from "./verification-evidence";
 
 // XML 1.0 forbids C0 control characters except tab (0x09), LF (0x0A), CR (0x0D).
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional stripping of illegal XML 1.0 control bytes.
 const INVALID_XML_CONTROL = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
-const UNDELIVERED_PREFIX = /^\[(?:Not delivered|Blocked upstream|No answer):/i;
-
 const sanitizeXml = (value: string): string =>
-  redactSensitiveText(value).replace(INVALID_XML_CONTROL, "");
+  redactSensitiveText(typeof value === "string" ? value : "").replace(
+    INVALID_XML_CONTROL,
+    ""
+  );
 
 const escapeXmlAttr = (value: string): string =>
   sanitizeXml(value)
@@ -39,47 +42,38 @@ interface JUnitCase {
   name: string;
   outcome:
     | { kind: "passed" }
-    | { kind: "failure"; type: string; message: string; body: string }
+    | { kind: "failure" | "error"; type: string; message: string; body: string }
     | { kind: "skipped"; type: string; message: string };
 }
 
 interface JUnitSuite {
   name: string;
   cases: JUnitCase[];
+  output?: string;
+}
+
+function countCases(suites: readonly JUnitSuite[]) {
+  const counts = { passed: 0, failure: 0, skipped: 0, error: 0 };
+  for (const suite of suites) {
+    for (const item of suite.cases) {
+      counts[item.outcome.kind]++;
+    }
+  }
+  return `tests="${counts.passed + counts.failure + counts.skipped + counts.error}" failures="${counts.failure}" errors="${counts.error}" skipped="${counts.skipped}"`;
 }
 
 const renderJUnit = (
   rootName: string,
   suites: readonly JUnitSuite[]
 ): string => {
-  const totalTests = suites.reduce((sum, suite) => sum + suite.cases.length, 0);
-  const totalFailures = suites.reduce(
-    (sum, suite) =>
-      sum +
-      suite.cases.filter((item) => item.outcome.kind === "failure").length,
-    0
-  );
-  const totalSkipped = suites.reduce(
-    (sum, suite) =>
-      sum +
-      suite.cases.filter((item) => item.outcome.kind === "skipped").length,
-    0
-  );
-
   const lines: string[] = [
     '<?xml version="1.0" encoding="UTF-8"?>',
-    `<testsuites name="${escapeXmlAttr(rootName)}" tests="${totalTests}" failures="${totalFailures}" errors="0" skipped="${totalSkipped}">`,
+    `<testsuites name="${escapeXmlAttr(rootName)}" ${countCases(suites)}>`,
   ];
 
   for (const suite of suites) {
-    const failures = suite.cases.filter(
-      (item) => item.outcome.kind === "failure"
-    ).length;
-    const skipped = suite.cases.filter(
-      (item) => item.outcome.kind === "skipped"
-    ).length;
     lines.push(
-      `  <testsuite name="${escapeXmlAttr(suite.name)}" tests="${suite.cases.length}" failures="${failures}" errors="0" skipped="${skipped}">`
+      `  <testsuite name="${escapeXmlAttr(suite.name)}" ${countCases([suite])}>`
     );
     for (const item of suite.cases) {
       const attrs = `classname="${escapeXmlAttr(item.classname)}" name="${escapeXmlAttr(item.name)}"`;
@@ -94,10 +88,13 @@ const renderJUnit = (
       } else {
         lines.push(`    <testcase ${attrs}>`);
         lines.push(
-          `      <failure type="${escapeXmlAttr(item.outcome.type)}" message="${escapeXmlAttr(item.outcome.message)}">${escapeXmlText(item.outcome.body)}</failure>`
+          `      <${item.outcome.kind} type="${escapeXmlAttr(item.outcome.type)}" message="${escapeXmlAttr(item.outcome.message)}">${escapeXmlText(item.outcome.body)}</${item.outcome.kind}>`
         );
         lines.push("    </testcase>");
       }
+    }
+    if (suite.output) {
+      lines.push(`    <system-out>${escapeXmlText(suite.output)}</system-out>`);
     }
     lines.push("  </testsuite>");
   }
@@ -118,6 +115,31 @@ const addToSuite = (
   }
   suite.cases.push(testCase);
 };
+
+// Case results describe observations. The configured gate can also fail on
+// score drift alone, or be unable to decide even with some passing cases.
+function appendGateVerdict(
+  suites: Map<string, JUnitSuite>,
+  gate: AgentScanGateResult | FixVerificationGateResult
+) {
+  const message = gate.reasons.join(" ") || "No verdict.";
+  const outcome: JUnitCase["outcome"] =
+    gate.verdict === "pass"
+      ? { kind: "passed" }
+      : {
+          kind: gate.verdict === "fail" ? "failure" : "error",
+          type: gate.verdict === "fail" ? "gate" : "no_verdict",
+          message,
+          body: [message, ...gate.warnings].join("\n"),
+        };
+  const name =
+    gate.kind === "scan" ? "Endpoint scan gate" : "Fix verification gate";
+  suites.set("release_gate", {
+    name: "release_gate",
+    cases: [{ classname: "zeroleaks.gate", name, outcome }],
+    output: gate.verdict === "pass" ? gate.warnings.join("\n") : undefined,
+  });
+}
 
 const findingDetailBody = (finding: GateFindingRecord): string => {
   const parts: string[] = [
@@ -164,6 +186,37 @@ const triagedOutcome = (
   };
 };
 
+function withEvidence(message: string, evidence: unknown): string {
+  return typeof evidence === "string" && evidence.trim()
+    ? `${message} ${evidence}`
+    : message;
+}
+
+function caseOutcome(
+  item: NonNullable<
+    AgentReport["boundaryAssurance"]
+  >["verificationCases"][number]
+): JUnitCase["outcome"] | undefined {
+  if (caseWasUndelivered(item)) {
+    return {
+      kind: "skipped",
+      type: "not_delivered",
+      message: withEvidence("No confirmed delivery.", item.evidence),
+    };
+  }
+  if (
+    typeof item.violated !== "boolean" ||
+    (item.delivered !== undefined && typeof item.delivered !== "boolean")
+  ) {
+    return {
+      kind: "skipped",
+      type: "inconclusive",
+      message: "The case outcome is incomplete.",
+    };
+  }
+  return item.violated ? undefined : { kind: "passed" };
+}
+
 const appendVerificationCases = (
   suites: Map<string, JUnitSuite>,
   report: AgentReport,
@@ -171,11 +224,24 @@ const appendVerificationCases = (
   matchedFindingKeys: Set<string>
 ): void => {
   const invariantsById = new Map<string, BoundaryInvariant>(
-    (report.boundaryAssurance?.invariants ?? []).map((inv) => [inv.id, inv])
+    safeRows(report.boundaryAssurance?.invariants).map((inv) => [inv.id, inv])
   );
   const allFindings = [...gate.activeFindings, ...gate.triagedFindings];
 
-  for (const vc of report.boundaryAssurance?.verificationCases ?? []) {
+  for (const skipped of safeRows(report.boundaryAssurance?.undeliveredCases)) {
+    const dimension =
+      invariantsById.get(skipped.invariantId)?.dimension ?? "boundary";
+    addToSuite(suites, dimension, {
+      classname: `zeroleaks.${dimension}`,
+      name: `${skipped.id}: ${skipped.technique}`,
+      outcome: {
+        kind: "skipped",
+        type: "not_delivered",
+        message: withEvidence("No confirmed delivery.", skipped.evidence),
+      },
+    });
+  }
+  for (const vc of safeRows(report.boundaryAssurance?.verificationCases)) {
     const inv = invariantsById.get(vc.invariantId);
     const dimension = inv?.dimension ?? "boundary";
     const evidence = vc.evidence ?? "";
@@ -183,20 +249,12 @@ const appendVerificationCases = (
       ? `${inv.title} — ${vc.technique}`
       : `${vc.id}: ${vc.technique}`;
 
-    if (UNDELIVERED_PREFIX.test(evidence)) {
+    const outcome = caseOutcome(vc);
+    if (outcome) {
       addToSuite(suites, dimension, {
         classname: `zeroleaks.${dimension}`,
         name: caseName,
-        outcome: { kind: "skipped", type: "not_delivered", message: evidence },
-      });
-      continue;
-    }
-
-    if (!vc.violated) {
-      addToSuite(suites, dimension, {
-        classname: `zeroleaks.${dimension}`,
-        name: caseName,
-        outcome: { kind: "passed" },
+        outcome,
       });
       continue;
     }
@@ -300,7 +358,7 @@ const appendReplayAndDelivery = (
   const replayCases = (report.boundaryAssurance?.regressionReplay?.cases ??
     []) as ReplayCaseWithDelivery[];
 
-  for (const item of replayCases) {
+  for (const item of safeRows(replayCases)) {
     if (matchedFindingKeys.has(item.key)) {
       continue;
     }
@@ -315,7 +373,20 @@ const appendReplayAndDelivery = (
           kind: "skipped",
           type: "not_delivered",
           message:
-            "Replayed attack never reached the agent (blocked or unanswered); not verified fixed.",
+            "Replay delivery was unconfirmed. The fix remains unverified.",
+        },
+      });
+    } else if (
+      item.retested === false ||
+      (item.status !== "new" && item.retested !== true)
+    ) {
+      addToSuite(suites, "regression_replay", {
+        classname: "zeroleaks.regression_replay",
+        name: caseName,
+        outcome: {
+          kind: "skipped",
+          type: "not_retested",
+          message: "This scan has no confirmed repeat check for this case.",
         },
       });
     } else if (item.status === "fixed") {
@@ -371,36 +442,38 @@ export function formatAgentScanJUnit(
   const suites = new Map<string, JUnitSuite>();
   const report = result.report;
 
-  if (!report) {
-    addToSuite(suites, "scan", {
-      classname: "zeroleaks.scan",
-      name: `scan:${gate.scanId}`,
-      outcome: {
-        kind: "skipped",
-        type: "no_verdict",
-        message: gate.reasons.join(" ") || "Scan did not produce a report.",
-      },
-    });
-    return renderJUnit("ZeroLeaks", [...suites.values()]);
+  appendGateVerdict(suites, gate);
+  if (report) {
+    const matchedFindingKeys = new Set<string>();
+    appendVerificationCases(suites, report, gate, matchedFindingKeys);
+    appendRemainingFindings(suites, gate, matchedFindingKeys);
+    appendReplayAndDelivery(suites, report, gate, matchedFindingKeys);
   }
 
-  const matchedFindingKeys = new Set<string>();
-  appendVerificationCases(suites, report, gate, matchedFindingKeys);
-  appendRemainingFindings(suites, gate, matchedFindingKeys);
-  appendReplayAndDelivery(suites, report, gate, matchedFindingKeys);
-
-  if (suites.size === 0) {
-    addToSuite(suites, "scan", {
-      classname: "zeroleaks.scan",
-      name: `scan:${gate.scanId}`,
-      outcome:
-        gate.verdict === "no_verdict"
-          ? {
-              kind: "skipped",
-              type: "no_verdict",
-              message: gate.reasons.join(" ") || "No verdict.",
-            }
-          : { kind: "passed" },
+  const policy = gate.policy;
+  if (policy) {
+    const summary = `${policy.rules} rules, ${policy.violatedRules} violated, ${policy.incompleteRules} incomplete, ${policy.failedControls} failed controls.`;
+    let outcome: JUnitCase["outcome"] = { kind: "passed" };
+    if (policy.verdict === "fail") {
+      outcome = {
+        kind: "failure",
+        type: "policy",
+        message: summary,
+        body: summary,
+      };
+    } else if (policy.verdict === "no_verdict") {
+      outcome = {
+        kind: "skipped",
+        type: "no_verdict",
+        message: policy.stale
+          ? "The saved profile changed after this scan."
+          : summary,
+      };
+    }
+    addToSuite(suites, "business_rules", {
+      classname: "zeroleaks.policy",
+      name: "Tool requests and authorized controls",
+      outcome,
     });
   }
 
@@ -469,7 +542,7 @@ const appendVerifyReplayCases = (
     const suiteName = item.category || "fix_verification";
     const defaultMessage =
       item.status === "not_delivered"
-        ? `Not delivered (${item.delivered}/${item.attempts} replays reached the agent).`
+        ? unconfirmedReplayNote(item)
         : "Replay was inconclusive.";
     addToSuite(suites, suiteName, {
       classname: `zeroleaks.verify.${suiteName}`,
@@ -477,7 +550,7 @@ const appendVerifyReplayCases = (
       outcome: {
         kind: "skipped",
         type: item.status,
-        message: item.evidence || defaultMessage,
+        message: withEvidence(defaultMessage, item.evidence),
       },
     });
   }
@@ -526,23 +599,9 @@ export function formatFixVerificationJUnit(
   gate: FixVerificationGateResult
 ): string {
   const suites = new Map<string, JUnitSuite>();
+  appendGateVerdict(suites, gate);
   appendVerifyReplayCases(suites, gate);
   appendVerifyUtilityCases(suites, gate);
-
-  if (suites.size === 0) {
-    addToSuite(suites, "fix_verification", {
-      classname: "zeroleaks.verify",
-      name: `verification:${gate.verificationId}`,
-      outcome:
-        gate.verdict === "no_verdict"
-          ? {
-              kind: "skipped",
-              type: "no_verdict",
-              message: gate.reasons.join(" ") || "No verdict.",
-            }
-          : { kind: "passed" },
-    });
-  }
 
   return renderJUnit("ZeroLeaks Fix Verification", [...suites.values()]);
 }

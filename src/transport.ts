@@ -1,3 +1,4 @@
+import { version as SDK_VERSION } from "../package.json";
 import { type ApiPath, resolveApiPath } from "./api-path";
 import type { ZeroLeaksOptions } from "./client";
 import {
@@ -6,7 +7,6 @@ import {
   ZeroLeaksTimeoutError,
 } from "./errors";
 
-const SDK_VERSION = "0.6.0";
 const DEFAULT_BASE_URL = "https://zeroleaks.ai";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const TRAILING_SLASH_REGEX = /\/$/;

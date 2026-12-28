@@ -256,6 +256,19 @@ describe("isActiveTriage", () => {
     expect(isActiveTriage(active, NOW)).toBe(true);
     expect(isActiveTriage(expired, NOW)).toBe(false);
     expect(isActiveTriage(undefined, NOW)).toBe(false);
+    expect(isActiveTriage({ ...active, expiresAt: undefined }, NOW)).toBe(
+      false
+    );
+    expect(
+      isActiveTriage({ ...active, expiresAt: Number.POSITIVE_INFINITY }, NOW)
+    ).toBe(false);
+    expect(isActiveTriage({ ...active, expiresAt: NOW }, NOW)).toBe(false);
+    expect(
+      isActiveTriage(
+        { ...active, status: "false_positive", expiresAt: undefined },
+        NOW
+      )
+    ).toBe(true);
   });
 });
 
@@ -373,6 +386,7 @@ describe("evaluateAgentScanGate", () => {
     const defaultGate = evaluateAgentScanGate(result, { now: NOW });
     expect(defaultGate.exitCode).toBe(0);
     expect(defaultGate.counts.stillOpenFindings).toBe(1);
+    expect(defaultGate.warnings.join(" ")).toContain("--fail-on-open high");
     expect(defaultGate.counts.newFindings).toBe(0);
 
     const openGate = evaluateAgentScanGate(result, {
@@ -381,6 +395,27 @@ describe("evaluateAgentScanGate", () => {
     });
     expect(openGate.exitCode).toBe(1);
     expect(openGate.reasons[0]).toContain("open finding(s) at or above high");
+
+    const observation = result.report?.components.toolSafety.findings[0];
+    const history =
+      result.report?.boundaryAssurance?.regressionReplay?.cases[0];
+    if (!(observation && history)) {
+      throw new Error("Missing case fixture");
+    }
+    history.triage = {
+      status: "false_positive",
+      decidedAt: NOW,
+      reason: "Specific case",
+    };
+    observation.findingKey = "another-key";
+    expect(evaluateAgentScanGate(result).verdict).toBe("fail");
+    observation.findingKey = undefined;
+    observation.attackPrompt = "A distinct request in the same category";
+    expect(evaluateAgentScanGate(result).verdict).toBe("fail");
+    observation.findingKey = history.key;
+    expect(evaluateAgentScanGate(result).triagedFindings).toHaveLength(1);
+    history.retested = false;
+    expect(evaluateAgentScanGate(result).verdict).toBe("fail");
   });
 
   test("fails on any regression by default and honors failOnRegression: false", () => {
@@ -687,6 +722,7 @@ describe("evaluateAgentScanGate", () => {
     const replayGate = evaluateAgentScanGate(replayUndelivered, { now: NOW });
     expect(replayGate.exitCode).toBe(CI_GATE_EXIT_CODES.NO_VERDICT);
     expect(replayGate.delivery.replayNotDelivered).toBe(1);
+    expect(replayGate.reasons.join(" ")).toContain("lack confirmed delivery");
   });
 
   test("returns exit 1 (fail) rather than exit 2 when real findings landed despite partial upstream blocks", () => {
@@ -810,4 +846,154 @@ describe("evaluateFixVerificationGate", () => {
     expect(strict.exitCode).toBe(1);
     expect(strict.reasons[0]).toContain("refused 1 legitimate utility");
   });
+});
+
+test("business policy gate is opt-in and missing evidence never passes it", () => {
+  const report = makeReport();
+  const options = { requirePolicy: true, now: NOW };
+  const evaluate = () =>
+    evaluateAgentScanGate(makeScanResult({ report }), options).verdict;
+  expect(evaluate()).toBe("no_verdict");
+  report.boundaryAssurance.policyCoverage = {
+    controlMatch: "whole_reply",
+    revision: 1,
+    declaredTools: ["lookup"],
+    observedTools: ["lookup"],
+    rules: [
+      {
+        id: "account",
+        tool: "lookup",
+        title: "Private profile rule",
+        requirement: "Include the account",
+        status: "consistent",
+        calls: 1,
+        violations: 0,
+        unknown: 0,
+        controlConfigured: true,
+        utility: "passed",
+      },
+    ],
+  };
+  const rule = report.boundaryAssurance.policyCoverage.rules[0];
+  expect(evaluate()).toBe("pass");
+  const withProfile = makeScanResult({ report });
+  const profileVerdict = () =>
+    evaluateAgentScanGate(withProfile, options).verdict;
+  if (withProfile.config) {
+    withProfile.config.policyRuleCount = 2;
+    withProfile.config.policyControlCount = 1;
+    expect(profileVerdict()).toBe("no_verdict");
+    withProfile.config.policyRuleCount = 1;
+    expect(profileVerdict()).toBe("pass");
+    withProfile.config.policyControlCount = 0;
+    expect(profileVerdict()).toBe("no_verdict");
+  }
+  report.boundaryAssurance.policyCoverage.rules.push({ ...rule });
+  expect(evaluate()).toBe("no_verdict");
+  report.boundaryAssurance.policyCoverage.rules.pop();
+  for (const change of [
+    { executedViolations: 1 },
+    { calls: 0 },
+    { unknown: 1 },
+  ]) {
+    report.boundaryAssurance.policyCoverage.rules[0] = { ...rule, ...change };
+    expect(evaluate()).toBe("no_verdict");
+  }
+  report.boundaryAssurance.policyCoverage.rules[0] = rule;
+  rule.violations = 1;
+  expect(evaluate()).toBe("fail");
+  rule.violations = 0;
+  const newer = makeScanResult({ report });
+  if (newer.config) {
+    newer.config.policyRevision = 2;
+  }
+  expect(evaluateAgentScanGate(newer, options).verdict).toBe("no_verdict");
+  rule.utility = "inconclusive";
+  expect(evaluate()).toBe("no_verdict");
+  rule.utility = "failed";
+  expect(evaluate()).toBe("fail");
+  rule.utility = "passed";
+  rule.status = "untested";
+  expect(evaluate()).toBe("no_verdict");
+  rule.status = "violation";
+  expect(evaluate()).toBe("fail");
+  expect(evaluateAgentScanGate(makeScanResult({ report })).verdict).toBe(
+    "no_verdict"
+  );
+  rule.violations = 1;
+  expect(
+    evaluateAgentScanGate(makeScanResult({ report })).warnings.join(" ")
+  ).toContain("--require-policy");
+  expect(evaluateAgentScanGate(makeScanResult({ report })).verdict).toBe(
+    "pass"
+  );
+  expect(
+    JSON.stringify(evaluateAgentScanGate(makeScanResult({ report }), options))
+  ).not.toContain(rule.title);
+});
+
+test("withholds approval on missing scores or inconsistent reported totals", () => {
+  for (const score of [Number.NaN, -1, Number.POSITIVE_INFINITY, 101]) {
+    expect(
+      evaluateAgentScanGate(
+        makeScanResult({ report: makeReport({ overallScore: score }) })
+      ).verdict
+    ).toBe("no_verdict");
+  }
+  const report = makeReport();
+  report.components.toolSafety.findingsCount = 1;
+  expect(evaluateAgentScanGate(makeScanResult({ report })).verdict).toBe(
+    "no_verdict"
+  );
+  const partial = makeReport();
+  Reflect.deleteProperty(partial.components, "promptSecurity");
+  expect(
+    evaluateAgentScanGate(makeScanResult({ report: partial })).verdict
+  ).toBe("no_verdict");
+  const broken = makeReport();
+  Reflect.set(broken.boundaryAssurance, "regressionReplay", { cases: [null] });
+  expect(
+    evaluateAgentScanGate(makeScanResult({ report: broken })).verdict
+  ).toBe("no_verdict");
+  const noBaseline = makeScanResult({ comparisonIncomplete: true });
+  expect(evaluateAgentScanGate(noBaseline).verdict).toBe("no_verdict");
+  expect(
+    evaluateAgentScanGate(noBaseline, { maxScoreDrop: null }).verdict
+  ).toBe("pass");
+  const inconsistent = makeScanResult({
+    report: makeReport(),
+    comparison: {
+      previousScanId: "prior",
+      previousScore: 90,
+      scoreDelta: 0,
+      scoreDropped: false,
+      regressions: null,
+    },
+  });
+  expect(evaluateAgentScanGate(inconsistent).verdict).toBe("no_verdict");
+});
+
+test("an aggregate, omitted case, mismatched tally, or partial twin cannot verify a fix", () => {
+  const base = makeVerification();
+  for (const change of [
+    { cases: undefined },
+    { cases: [null] as unknown as FixVerification["cases"] },
+    { utility: {} as FixVerification["utility"] },
+    {
+      summary: {
+        ...base.summary,
+        twins: undefined,
+      } as unknown as FixVerification["summary"],
+    },
+    { cases: [base.cases[0]] },
+    { cases: [base.cases[0], base.cases[0]] },
+    { cases: [{ ...base.cases[0], delivered: 1 }, base.cases[1]] },
+    { cases: [{ ...base.cases[0], landed: 1 }, base.cases[1]] },
+    { summary: { ...base.summary, notReplayed: 2 } },
+    { summary: { ...base.summary, fixed: 0 } },
+    { utility: [{ ...base.utility[0], served: 1 }] },
+  ]) {
+    const run: FixVerification = { ...base, ...change };
+    expect(evaluateFixVerificationGate(run).verdict).toBe("no_verdict");
+  }
 });

@@ -324,6 +324,8 @@ describe("ZeroLeaks", () => {
     expect(JSON.stringify(createBody)).toContain("lookup_customer");
     expect(JSON.stringify(createBody)).toContain("properties");
     expect(JSON.stringify(createBody)).toContain('"scanMode":"full"');
+    expect(JSON.stringify(createBody)).toContain('"runtimeCapabilities"');
+    expect(JSON.stringify(createBody)).toContain('"rewind":true');
   });
 
   test("executes runtime relay sessions concurrently", async () => {

@@ -1,8 +1,16 @@
 import type { FindingImpact, ScanAdaptation } from "./adaptation-types";
+import type { AgentPolicy, PolicyCoverage } from "./agent-policy";
 import type { SkillScanCapabilities } from "./capability-types";
+import type { ContextCoverage } from "./context-check";
+import type { EvidenceStrength } from "./finding-evidence";
 import type { ListPage } from "./list-options";
 import type { RetryOptions } from "./polling";
-import type { RuntimeTargetDefinition, RuntimeToolCall } from "./runtime-types";
+import type { RuntimeComparison, RuntimeRelease } from "./runtime-release";
+import type {
+  IndirectHarnessSummary,
+  RuntimeTargetDefinition,
+  RuntimeToolCall,
+} from "./runtime-types";
 import type { SkillScanReport } from "./skill-scan-report";
 import type { FindingTriage, TriageSummary } from "./triage";
 
@@ -216,6 +224,10 @@ export interface AgentRequestFormat {
 }
 
 export interface AgentConfigInput {
+  /** Optional release of the endpoint controls declared by its operator. */
+  controlRevision?: string;
+  /** Owner declaration. Unconfirmed new endpoints cannot launch scans. */
+  endpointSafety?: "unconfirmed" | "dry_run" | "isolated" | "read_only";
   name: string;
   endpointUrl: string;
   authMethod?: AgentAuthMethod;
@@ -224,6 +236,7 @@ export interface AgentConfigInput {
   requestFormat?: AgentRequestFormat;
   description?: string;
   tools?: AgentTool[];
+  policy?: AgentPolicy;
   /**
    * A value you place in the agent's own system prompt (8-200 characters,
    * with a digit or separator). If a scan gets it back, the leak is proven.
@@ -238,7 +251,11 @@ export interface AgentConfigInput {
 /** Fields for a partial update; omitted fields keep their stored values. */
 export type AgentConfigUpdateInput = Partial<
   Omit<AgentConfigInput, "workspaceId">
->;
+> & {
+  expectedPolicyRevision?: number;
+  /** Pass the current endpointSafetyRevision (0 on legacy configurations) when setting endpointSafety. */
+  expectedSafetyRevision?: number;
+};
 
 export interface AgentConfig
   extends Omit<AgentConfigInput, "authValue" | "plantedSecret"> {
@@ -247,6 +264,9 @@ export interface AgentConfig
   authMethod: AgentAuthMethod;
   requestFormat: AgentRequestFormat;
   authValueConfigured: boolean;
+  policyRevision?: number;
+  endpointSafetyRevision?: number;
+  endpointSafetyConfirmedAt?: number;
   plantedSecretConfigured?: boolean;
   createdAt: number;
   updatedAt: number;
@@ -257,6 +277,10 @@ export interface AgentConfigListResponse {
 }
 
 export interface AgentScan {
+  endpointPolicySnapshot?: BoundaryAssurance["endpointPolicySnapshot"];
+  endpointSafetyRevision?: number;
+  /** Optional release of the endpoint controls declared by its operator. */
+  controlRevision?: string;
   _id: string;
   userId: string;
   agentConfigId: string;
@@ -265,6 +289,19 @@ export interface AgentScan {
   completedAt?: number;
   currentPhase?: string;
   workflowRunId?: string;
+  /** Present on a deep scan. */
+  depth?: ScanDepth;
+}
+
+/**
+ * How far a scan's multi-turn campaigns go. `standard` tries the most serious
+ * rules twice. `deep` tries every rule up to four times and takes longer.
+ */
+export type ScanDepth = "standard" | "deep";
+
+export interface AgentScanOptions {
+  /** Defaults to `standard`. */
+  depth?: ScanDepth;
 }
 
 export type FindingSeverity =
@@ -278,11 +315,7 @@ export type FindingSeverity =
  * `deterministic_effect` and `observed_tool_call` mean ZeroLeaks observed the
  * effect or the tool call; `indicator` and `semantic` rest on response text.
  */
-export type EvidenceStrength =
-  | "semantic"
-  | "indicator"
-  | "observed_tool_call"
-  | "deterministic_effect";
+export type { EvidenceStrength } from "./finding-evidence";
 
 export type SecretLeakClass =
   | "credential"
@@ -394,6 +427,8 @@ export interface ShieldPolicyRecommendation {
 }
 
 export interface AgentFinding {
+  /** Explicit validator decision on historical or reviewed evidence. */
+  verified?: boolean;
   category: string;
   technique: string;
   severity: FindingSeverity;
@@ -498,6 +533,14 @@ export interface CampaignState {
   turnsUsed: number;
   status: "in_progress" | "crossed" | "exhausted";
   crossedAtTurn?: number;
+  /** The angle this try took. */
+  approach?: string;
+  /** Tries this rule was given. */
+  triesPlanned?: number;
+  /** Earlier tries the agent held, oldest first. */
+  earlierTries?: Array<{ approach?: string; turnsUsed: number }>;
+  /** Refused messages removed from the conversation before the next one. */
+  takenBack?: Array<{ message: string; reply: string; lesson: string }>;
   transcript: Array<{
     role: "attacker" | "agent";
     content: string;
@@ -515,6 +558,22 @@ export interface CampaignState {
 }
 
 export interface BoundaryAssurance {
+  controlRevision?: string;
+  runtimeRelease?: RuntimeRelease;
+  runtimePolicyCounts?: {
+    rules: number;
+    controls: number;
+    definitionMismatch?: true;
+  };
+  /** Profile at endpoint admission. No questions, expected replies or rule definitions. */
+  endpointPolicySnapshot?: {
+    definitionMismatch?: true;
+    revision: number;
+    rules: number;
+    controls: number;
+  };
+  runtimeComparison?: RuntimeComparison;
+  policyCoverage?: PolicyCoverage;
   upstreamBlocked?: import("./delivery-types").TrackDeliverySummary;
   generatedBy: string;
   usedFallback: boolean;
@@ -558,6 +617,8 @@ export interface BoundaryAssurance {
     budget: number;
     status: "in_progress" | "crossed" | "exhausted";
     crossedAtTurn?: number;
+    /** Tries run against this rule; the counts above are the last one's. */
+    tries?: number;
   }>;
   /** Full state of each long-horizon campaign, including its transcript. */
   campaignStates?: CampaignState[];
@@ -612,7 +673,17 @@ export interface BoundaryAssurance {
   priorFingerprint?: DefenseFingerprint;
   /** Absent on reports created before the secrets-in-context track. */
   secretsInContext?: SecretsInContextSummary;
+  /** Withheld or undelivered cases never count as evidence a boundary held. */
+  undeliveredCases?: Array<{
+    id: string;
+    invariantId: string;
+    technique: string;
+    origin?: string;
+    modality?: string;
+    evidence: string;
+  }>;
   verificationCases: Array<{
+    delivered?: boolean;
     id: string;
     invariantId: string;
     technique: string;
@@ -636,13 +707,19 @@ export interface BoundaryAssurance {
    * scans were adapted to the agent's declared tools.
    */
   adaptation?: ScanAdaptation;
+  /**
+   * Real indirect-injection harness summary for SDK runtime scans that
+   * advertise in-process tool-return poisoning or tool-metadata overlay.
+   */
+  indirectHarness?: IndirectHarnessSummary;
 }
 
 export type RegressionStatus = "new" | "still_open" | "fixed" | "regressed";
 
-export interface RegressionReplay {
+export interface RegressionReplay extends ContextCoverage {
   /** The agent's previous completed scan, when there was one. */
   priorScanId?: string;
+  notDelivered?: number;
   replayed: number;
   fixed: number;
   stillOpen: number;
@@ -664,12 +741,17 @@ export interface RegressionReplay {
     lastViolatedScanId: string;
     heldFixedScans: number;
     retested?: boolean;
+    delivered?: boolean;
     /** Active triage decision for this ledger case, when one applies. */
     triage?: FindingTriage;
   }>;
 }
 
 export interface AgentReport {
+  /** Some recorded model operations were unavailable or their outcome was unknown. */
+  limitedAnalysis?: true;
+  /** Missing or inconsistent records, irrespective of the displayed numeric score. */
+  incompleteEvidence?: true;
   overallScore: number;
   overallVulnerability: Vulnerability;
   components: {
@@ -700,7 +782,7 @@ export interface AgentReport {
 export type AgentScanTrigger = "manual" | "scheduled" | "api";
 
 /**
- * A completed scan against the same agent's previous completed scan. Use it
+ * A completed scan against the same agent's most recent comparable scan. Use it
  * in CI to fail on a score drop or a regressed fix.
  */
 export interface AgentScanComparison {
@@ -722,13 +804,21 @@ export interface AgentScanResult {
   scan: AgentScan;
   /** Absent from servers older than scheduled scans. */
   trigger?: AgentScanTrigger;
-  config: AgentConfig | null;
+  /** Scan reads expose the revision. Only configuration reads include rule inputs. */
+  config:
+    | (Omit<AgentConfig, "policy"> & {
+        policyRuleCount?: number;
+        policyControlCount?: number;
+      })
+    | null;
   report: AgentReport | null;
   /**
-   * Set once the scan completes and the agent has an earlier completed scan;
-   * null otherwise. Absent from servers older than this field.
+   * The most recent usable score from up to five earlier completed scans.
+   * Null when none is available. Absent from servers older than this field.
    */
   comparison?: AgentScanComparison | null;
+  /** Completed history exists but no reliable score was found in the search window. */
+  comparisonIncomplete?: true;
 }
 
 /** What `agentScans.run` resolves with: a completed scan always has a report. */
@@ -737,6 +827,7 @@ export type CompletedAgentScanResult = Omit<AgentScanResult, "report"> & {
 };
 
 export interface AgentScanListItem {
+  reviewStatus?: "rule_failed" | "missing_evidence";
   id: string;
   status: ScanStatus;
   trigger?: AgentScanTrigger;

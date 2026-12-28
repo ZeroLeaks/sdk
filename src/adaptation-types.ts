@@ -1,5 +1,4 @@
 // How a scan was fitted to the agent, and what a finding shows the agent did.
-// Split from types.ts to keep that file under the repo's line limit.
 
 /** What an agent can do, read from the tools it declared. */
 export type AgentCapability =
@@ -39,6 +38,8 @@ export interface ScanAdaptation {
    * one per missing capability, to catch an undeclared tool.
    */
   undeclaredChecks: string[];
+  purposeAdapted?: boolean;
+  reclaimedForPurpose?: number;
 }
 
 export interface FindingImpact {

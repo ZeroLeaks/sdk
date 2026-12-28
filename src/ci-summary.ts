@@ -115,6 +115,11 @@ export function formatAgentScanMarkdown(gate: AgentScanGateResult): string {
     `| Status | \`${gate.scanStatus}\` |`,
     `| Score | ${formatScoreCell(gate)} |`,
     `| Attacks run | ${gate.attacksRun} |`,
+    ...(gate.policy
+      ? [
+          `| Business rules | ${gate.policy.rules} total, ${gate.policy.violatedRules} violated, ${gate.policy.incompleteRules} incomplete, ${gate.policy.failedControls} failed controls |`,
+        ]
+      : []),
     `| Active findings | ${gate.counts.activeFindings} (critical: ${gate.counts.activeBySeverity.critical}, high: ${gate.counts.activeBySeverity.high}, medium: ${gate.counts.activeBySeverity.medium}, low: ${gate.counts.activeBySeverity.low}) |`,
     `| New findings | ${gate.counts.newFindings} |`,
     `| Regressions | ${gate.regressions.length} |`,
