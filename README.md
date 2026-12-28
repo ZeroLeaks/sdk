@@ -2,6 +2,10 @@
 
 Official TypeScript SDK for ZeroLeaks. Run hosted red-team scans through your actual application agent, with its model settings, instructions, memory, middleware, tools, and tool execution loop, or against a deployed HTTPS endpoint.
 
+## New in 0.8.0
+
+Pass the public `mcp-link` descriptor as `requireShieldReceipt` to `evaluateReleasePromotion` to require recent signed decisions for a registered report, policy and tool set. Keep the descriptor and audit anchor independent of the export. A member review is separate. See [release checks](https://zeroleaks.ai/docs/sdk/release-evidence#require-signed-shield-decisions).
+
 ## New in 0.7.0
 
 Use the matching Platform release for the new CI checks. Run `zeroleaks-ci --version` to check which SDK your build uses.

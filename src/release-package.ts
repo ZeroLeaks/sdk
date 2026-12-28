@@ -1,4 +1,5 @@
 import { recordOf } from "./report-delivery";
+import { currentShieldEvidence } from "./shield-receipt";
 import { withinTriageWindow } from "./triage-window";
 
 /** Pin the server's report.exported metadata through an independent audit channel. */
@@ -95,7 +96,10 @@ export async function verifyReleasePackage(
       !(
         anchor.scanId &&
         evidence?.scanId === anchor.scanId &&
-        evidence.schema === "zeroleaks.release-evidence.v1" &&
+        evidence.schema ===
+          (evidence.shieldProxy === undefined
+            ? "zeroleaks.release-evidence.v1"
+            : "zeroleaks.release-evidence.v2") &&
         bundle.workspaceAudit === true &&
         file.packageSha256 === anchor.packageSha256 &&
         (await digest(bundle)) === anchor.packageSha256 &&
@@ -116,7 +120,8 @@ export async function verifyReleasePackage(
     const approved =
       latest.decision === "approve" &&
       evidence.recommendation === "review" &&
-      risksCurrent(evidence.findings);
+      risksCurrent(evidence.findings) &&
+      (await currentShieldEvidence(evidence));
     return { ...matched, decision: approved ? "approved" : "unknown" };
   } catch {
     return unconfirmed();
