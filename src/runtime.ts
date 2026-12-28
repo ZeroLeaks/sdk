@@ -13,6 +13,7 @@ export interface RuntimeHandlerTargetOptions {
     invocation: RuntimeTargetInvocation
   ) => Promise<RuntimeTargetResponse | string> | RuntimeTargetResponse | string;
   reset?: (sessionId: string) => Promise<void> | void;
+  rewind?: (sessionId: string, turns: number) => Promise<void> | void;
 }
 
 export const createRuntimeTarget = (
@@ -24,6 +25,7 @@ export const createRuntimeTarget = (
       : options.definition,
   invoke: options.invoke,
   reset: options.reset,
+  rewind: options.rewind,
 });
 
 export const defineRuntimeTarget = <Target extends RuntimeScanTarget>(

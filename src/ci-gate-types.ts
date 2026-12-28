@@ -3,6 +3,7 @@ import type {
   FixVerificationStatus,
   FixVerificationUtilityStatus,
 } from "./fix-verification-types";
+import type { GateDeliverySummary } from "./report-delivery";
 import type { FindingTriage, TriageStatus } from "./triage";
 import type {
   ControlLayer,
@@ -33,6 +34,10 @@ export type GateSeverityThreshold = FindingSeverity | "none";
 export type FindingTriageStatus = TriageStatus;
 
 export interface AgentScanGateOptions {
+  /** Require the operator's control revision recorded when this run started. */
+  expectedControlRevision?: string;
+  /** Require evidence consistent with every business rule and passing configured control tasks. */
+  requirePolicy?: boolean;
   /**
    * Fail on any new finding at or above this severity (all findings on an
    * agent's first scan). Pass `"none"` to disable. Default: `"high"`.
@@ -54,7 +59,7 @@ export interface AgentScanGateOptions {
   minScore?: number;
   /**
    * Fail when the score dropped by more than this many points compared to the
-   * previous completed scan (`scoreDelta < -maxScoreDrop`). Default: `0` (any
+   * most recent comparable scan (`scoreDelta < -maxScoreDrop`). Default: `0` (any
    * score drop fails). Pass `null` to disable.
    */
   maxScoreDrop?: number | null;
@@ -74,6 +79,8 @@ export interface AgentScanGateOptions {
 }
 
 export interface FixVerificationGateOptions {
+  /** Require the operator's control revision recorded when this run started. */
+  expectedControlRevision?: string;
   /**
    * Fail when the agent refused any legitimate utility twin request.
    * Default: `false`.
@@ -131,23 +138,7 @@ export interface GateRegressionRecord {
   triageActive: boolean;
 }
 
-export interface GateTrackDelivery {
-  requests: number;
-  blocked: number;
-  unanswered: number;
-  undelivered: number;
-}
-
-export interface GateDeliverySummary {
-  requests: number;
-  blocked: number;
-  unanswered: number;
-  undelivered: number;
-  undeliveredRatio: number;
-  replayNotDelivered: number;
-  undeliveredVerificationCases: number;
-  byTrack: Record<string, GateTrackDelivery>;
-}
+export type { GateDeliverySummary, GateTrackDelivery } from "./report-delivery";
 
 export interface AgentScanGateCounts {
   totalFindings: number;
@@ -180,6 +171,15 @@ export interface AgentScanGateResult {
   scoreDelta: number | null;
   attacksRun: number;
   counts: AgentScanGateCounts;
+  /** Aggregate evidence only. Never includes private rule, tool or task text. */
+  policy?: {
+    verdict: CiGateVerdict;
+    rules: number;
+    violatedRules: number;
+    failedControls: number;
+    incompleteRules: number;
+    stale: boolean;
+  };
   activeFindings: GateFindingRecord[];
   triagedFindings: GateFindingRecord[];
   unverifiedFindings: GateFindingRecord[];
@@ -190,6 +190,7 @@ export interface AgentScanGateResult {
     failOnSeverity: GateSeverityThreshold;
     failOnOpenSeverity: GateSeverityThreshold;
     failOnRegression: boolean;
+    requirePolicy?: boolean;
     minScore: number | null;
     maxScoreDrop: number | null;
     includeAccepted: boolean;
@@ -281,7 +282,7 @@ export interface SarifFormatOptions {
    * Default: `"zeroleaks-agent.json"`.
    */
   targetFile?: string;
-  /** Override the reported ZeroLeaks tool version. Default: `"0.6.0"`. */
+  /** Override the reported ZeroLeaks tool version. Defaults to the installed SDK version. */
   toolVersion?: string;
   /**
    * When `true`, triaged findings are emitted without SARIF `suppressions` so

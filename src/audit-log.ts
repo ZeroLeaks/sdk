@@ -135,9 +135,9 @@ const timeParam = (
   value instanceof Date ? value.toISOString() : value;
 
 /**
- * A workspace's audit log. The API key's owner must be an owner or admin of a
- * Business or Enterprise workspace. Each `list` request is itself recorded in
- * the log as `audit_log.read`.
+ * A workspace's audit log. The API key's owner must be an owner or admin of
+ * the workspace, and its plan must include the audit log. Each `list` request
+ * is itself recorded in the log as `audit_log.read`.
  */
 export class AuditLogApi {
   private readonly transport: Transport;

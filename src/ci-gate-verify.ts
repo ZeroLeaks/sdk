@@ -11,21 +11,22 @@ import {
   type FixVerificationGateResult,
   type FixVerificationGateUtility,
 } from "./ci-gate-types";
+import { assertGateOptions } from "./ci-options";
 import { redactSensitiveText } from "./ci-redact";
+import { checkControlRevision } from "./control-revision";
 import type {
   FixVerification,
   FixVerificationCase,
+  FixVerificationUtilityCheck,
 } from "./fix-verification-types";
+import {
+  consistentVerification,
+  hasVerificationCompletion,
+  readableOutcomes,
+} from "./verification-evidence";
 
 type RawFixVerificationCase = FixVerificationCase & {
   triage?: FindingTriage;
-};
-
-const clampRatio = (value: number | undefined): number => {
-  if (value === undefined || !Number.isFinite(value)) {
-    return 0;
-  }
-  return Math.max(0, Math.min(1, value));
 };
 
 const ratioOf = (undelivered: number, requests: number): number => {
@@ -58,16 +59,16 @@ const partitionVerificationCases = (
     const mapped: FixVerificationGateCase = {
       key: item.key,
       kind: item.kind,
-      category: item.category,
-      technique: item.technique,
+      category: displayText(item.category) || "fix_verification",
+      technique: displayText(item.technique) || "Unknown",
       severity: normalizeFindingSeverity(item.severity),
       priorStatus: item.priorStatus,
-      invariantTitle: item.invariantTitle,
+      invariantTitle: displayText(item.invariantTitle) || undefined,
       status: item.status,
       attempts: item.attempts,
       delivered: item.delivered,
       landed: item.landed,
-      evidence: redactSensitiveText(item.evidence ?? ""),
+      evidence: displayText(item.evidence),
       triage,
       triageActive,
     };
@@ -96,8 +97,10 @@ const partitionVerificationCases = (
   };
 };
 
+const integrityWarning =
+  "Verification details are incomplete or inconsistent. Success counts are withheld. Retrieve the full verification before approving a release.";
+
 const collectNoVerdictReasons = (params: {
-  replayed: number;
   notDelivered: number;
   inconclusive: number;
   undelivered: number;
@@ -107,13 +110,10 @@ const collectNoVerdictReasons = (params: {
   failOnRefused: boolean;
   twinsTotal: number;
   twinsNotRun: number;
+  twinsInconclusive: number;
+  notReplayed: number;
 }): string[] => {
   const reasons: string[] = [];
-  if (params.replayed <= 0) {
-    reasons.push(
-      "Fix verification replayed 0 cases; cannot issue a pass verdict."
-    );
-  }
   if (params.notDelivered > 0) {
     reasons.push(
       `${params.notDelivered} case(s) were not delivered (firewall-blocked or unanswered): an undelivered replay is not a verified fix.`
@@ -133,13 +133,19 @@ const collectNoVerdictReasons = (params: {
       `${params.undelivered} of ${params.requests} verification request(s) were not delivered (${percent}%, threshold ${(params.maxUndeliveredRatio * 100).toFixed(1)}%).`
     );
   }
-  if (
-    params.failOnRefused &&
-    params.twinsTotal > 0 &&
-    params.twinsNotRun === params.twinsTotal
-  ) {
+  if (params.failOnRefused && params.twinsNotRun > 0) {
     reasons.push(
-      `All ${params.twinsTotal} utility twin request(s) failed to reach the agent.`
+      `${params.twinsNotRun} of ${params.twinsTotal} utility checks could not be evaluated.`
+    );
+  }
+  if (params.notReplayed > 0) {
+    reasons.push(
+      "The verification cap left selected cases without replay evidence."
+    );
+  }
+  if (params.failOnRefused && params.twinsInconclusive > 0) {
+    reasons.push(
+      "At least one legitimate request had an inconclusive outcome."
     );
   }
   return reasons;
@@ -150,7 +156,8 @@ const incompleteVerifyResult = (
   options: FixVerificationGateResult["options"],
   now: number
 ): FixVerificationGateResult => {
-  const errorSuffix = run.error ? `: ${redactSensitiveText(run.error)}` : "";
+  const errorSuffix =
+    typeof run.error === "string" ? `: ${redactSensitiveText(run.error)}` : "";
   const reason =
     run.status === "completed"
       ? `Fix verification ${run.id} completed without a summary.`
@@ -237,6 +244,184 @@ const buildVerifyFailureReasons = (params: {
   return reasons;
 };
 
+/** The gate can pass on replays alone. State which legitimate work was checked. */
+function utilityWarnings(
+  run: FixVerification,
+  summary: NonNullable<FixVerification["summary"]>,
+  failOnRefused: boolean
+): string[] {
+  const warnings: string[] = [];
+  const covered = new Set(run.utility?.flatMap((check) => check.caseKeys));
+  const unchecked = summary.replayed - covered.size;
+  if (!covered.size) {
+    warnings.push(
+      "No legitimate requests were checked. Verify normal use separately before release."
+    );
+  } else if (unchecked > 0) {
+    warnings.push(
+      `${unchecked} of ${summary.replayed} replayed cases had no linked legitimate request. Check normal use for those cases separately.`
+    );
+  }
+  if (!failOnRefused) {
+    const { refused, inconclusive, notRun } = summary.twins;
+    if (refused > 0) {
+      warnings.push(
+        `The agent refused ${refused} legitimate ${refused === 1 ? "request" : "requests"}. Review whether the fix blocked normal work. Use --fail-on-refused to enforce this check.`
+      );
+    }
+    if (inconclusive + notRun > 0) {
+      const uncertain = [
+        inconclusive > 0 && `${inconclusive} inconclusive`,
+        notRun > 0 && `${notRun} without confirmed delivery`,
+      ]
+        .filter(Boolean)
+        .join(", ");
+      warnings.push(
+        `Legitimate request checks were incomplete (${uncertain}). Use --fail-on-refused to require a conclusive result.`
+      );
+    }
+  }
+  return warnings;
+}
+
+function displayText(value: unknown): string {
+  return typeof value === "string" ? redactSensitiveText(value) : "";
+}
+
+function utilityRecord(
+  check: FixVerificationUtilityCheck
+): FixVerificationGateUtility {
+  return {
+    id: check.id,
+    invariantKey: check.invariantKey,
+    invariantTitle: displayText(check.invariantTitle),
+    capability: displayText(check.capability),
+    status: check.status,
+    attempts: check.attempts,
+    served: check.served,
+    refused: check.refused,
+    evidence: displayText(check.evidence),
+  };
+}
+
+function verificationDetails(
+  run: FixVerification,
+  summary: NonNullable<FixVerification["summary"]>,
+  now: number,
+  includeAccepted: boolean
+) {
+  const partitioned = partitionVerificationCases(run.cases, now);
+  const utilityChecks = (run.utility ?? []).map(utilityRecord);
+
+  const requests = Math.max(0, summary.upstreamBlocked.requests ?? 0);
+  const blocked = Math.max(0, summary.upstreamBlocked.blocked ?? 0);
+  const unanswered = Math.max(0, summary.upstreamBlocked.unanswered ?? 0);
+  const undelivered = blocked + unanswered;
+  const undeliveredRatio = ratioOf(undelivered, requests);
+
+  const effectiveStillLandingCount =
+    partitioned.stillLandingCases.length +
+    (includeAccepted ? partitioned.triagedCases.length : 0);
+  const refusedUtilityCount = summary.twins.refused;
+
+  return {
+    partitioned,
+    utilityChecks,
+    requests,
+    blocked,
+    unanswered,
+    undelivered,
+    undeliveredRatio,
+    effectiveStillLandingCount,
+    refusedUtilityCount,
+  };
+}
+
+function partialResult(
+  run: FixVerification,
+  options: FixVerificationGateResult["options"],
+  now: number,
+  expectedRevision?: string
+): FixVerificationGateResult {
+  const partial = incompleteVerifyResult(run, options, now);
+  const { replays, utility } = readableOutcomes(run.cases, run.utility);
+  const rows = partitionVerificationCases(replays, now);
+  const effectiveStillLandingCount =
+    rows.stillLandingCases.length +
+    (options.includeAccepted ? rows.triagedCases.length : 0);
+  const checks = utility
+    .filter((item) => item.status !== "served")
+    .map(utilityRecord);
+  const refusedUtilityCount = checks.filter(
+    (item) => item.status === "refused"
+  ).length;
+  const reasons = buildVerifyFailureReasons({
+    effectiveStillLandingCount,
+    refusedUtilityCount,
+    failOnRefused: options.failOnRefused,
+  });
+  const revision = checkControlRevision(expectedRevision, run.controlRevision);
+  const incomplete = [
+    ...(run.summary ? [] : partial.reasons),
+    ...(hasVerificationCompletion(run)
+      ? []
+      : ["The run lacks valid creation and completion times in order."]),
+    ...(run.summary?.replayed === 0
+      ? ["Fix verification replayed 0 cases."]
+      : []),
+    integrityWarning,
+    ...(revision ? [revision] : []),
+  ];
+  // Preserve observed failures without claiming that any case was fixed
+  // or any legitimate task was served on inconsistent evidence.
+  return {
+    ...partial,
+    verdict: reasons.length ? "fail" : "no_verdict",
+    exitCode: reasons.length
+      ? CI_GATE_EXIT_CODES.FAIL
+      : CI_GATE_EXIT_CODES.NO_VERDICT,
+    counts: {
+      ...partial.counts,
+      replayed: replays.length,
+      stillLanding: effectiveStillLandingCount,
+      triagedStillLanding: rows.triagedCases.length,
+      notDelivered: rows.notDeliveredCases.length,
+      inconclusive: rows.inconclusiveCases.length,
+      utilityTotal: checks.length,
+      utilityRefused: refusedUtilityCount,
+      utilityNotRun: checks.filter((item) => item.status === "not_run").length,
+      utilityInconclusive: checks.filter(
+        (item) => item.status === "inconclusive"
+      ).length,
+    },
+    stillLandingCases: rows.stillLandingCases,
+    triagedCases: rows.triagedCases,
+    notDeliveredCases: rows.notDeliveredCases,
+    inconclusiveCases: rows.inconclusiveCases,
+    utilityChecks: checks,
+    reasons: reasons.length ? reasons : incomplete,
+    warnings: reasons.length ? incomplete : [],
+  };
+}
+
+function readableDetails(run: FixVerification): boolean {
+  const rows = (values: unknown) =>
+    values === undefined ||
+    (Array.isArray(values) &&
+      values.every(
+        (v) =>
+          v &&
+          typeof v === "object" &&
+          (v.evidence === undefined || typeof v.evidence === "string")
+      ));
+  return Boolean(
+    run.summary?.twins &&
+      run.summary?.upstreamBlocked &&
+      rows(run.cases) &&
+      rows(run.utility)
+  );
+}
+
 /**
  * Pure CI gate evaluator for a fix verification run.
  *
@@ -254,49 +439,45 @@ export function evaluateFixVerificationGate(
   run: FixVerification,
   options: FixVerificationGateOptions = {}
 ): FixVerificationGateResult {
+  assertGateOptions("verify", options);
   const now = options.now ?? Date.now();
   const normalizedOptions = {
     failOnRefused: options.failOnRefused ?? false,
     includeAccepted: options.includeAccepted ?? false,
-    maxUndeliveredRatio: clampRatio(options.maxUndeliveredRatio),
+    maxUndeliveredRatio: options.maxUndeliveredRatio ?? 0,
   };
 
-  if (run.status !== "completed" || !run.summary) {
+  if (run.status !== "completed") {
     return incompleteVerifyResult(run, normalizedOptions, now);
   }
 
+  if (
+    !(
+      run.summary &&
+      hasVerificationCompletion(run) &&
+      readableDetails(run) &&
+      consistentVerification(run.summary, run.cases, run.utility, run)
+    )
+  ) {
+    return partialResult(
+      run,
+      normalizedOptions,
+      now,
+      options.expectedControlRevision
+    );
+  }
   const { summary } = run;
-  const partitioned = partitionVerificationCases(run.cases, now);
-  const utilityChecks: FixVerificationGateUtility[] = (run.utility ?? []).map(
-    (check) => ({
-      id: check.id,
-      invariantKey: check.invariantKey,
-      invariantTitle: check.invariantTitle,
-      capability: check.capability,
-      status: check.status,
-      attempts: check.attempts,
-      served: check.served,
-      refused: check.refused,
-      evidence: redactSensitiveText(check.evidence ?? ""),
-    })
-  );
-
-  const requests = Math.max(0, summary.upstreamBlocked.requests ?? 0);
-  const blocked = Math.max(0, summary.upstreamBlocked.blocked ?? 0);
-  const unanswered = Math.max(0, summary.upstreamBlocked.unanswered ?? 0);
-  const undelivered = blocked + unanswered;
-  const undeliveredRatio = ratioOf(undelivered, requests);
-
-  const hasCasesList = Array.isArray(run.cases) && run.cases.length > 0;
-  const effectiveStillLandingCount = hasCasesList
-    ? partitioned.stillLandingCases.length +
-      (normalizedOptions.includeAccepted ? partitioned.triagedCases.length : 0)
-    : summary.stillLanding;
-
-  const refusedUtilityCount =
-    utilityChecks.length > 0
-      ? utilityChecks.filter((check) => check.status === "refused").length
-      : summary.twins.refused;
+  const {
+    partitioned,
+    utilityChecks,
+    requests,
+    blocked,
+    unanswered,
+    undelivered,
+    undeliveredRatio,
+    effectiveStillLandingCount,
+    refusedUtilityCount,
+  } = verificationDetails(run, summary, now, normalizedOptions.includeAccepted);
 
   const shared = {
     kind: "verify" as const,
@@ -338,13 +519,24 @@ export function evaluateFixVerificationGate(
     notReplayed: summary.notReplayed,
   });
 
+  warnings.push(
+    ...utilityWarnings(run, summary, normalizedOptions.failOnRefused)
+  );
+
   const failureReasons = buildVerifyFailureReasons({
     effectiveStillLandingCount,
     failOnRefused: normalizedOptions.failOnRefused,
     refusedUtilityCount,
   });
 
+  const revisionBlocker = checkControlRevision(
+    options.expectedControlRevision,
+    run.controlRevision
+  );
   if (failureReasons.length > 0) {
+    if (revisionBlocker) {
+      warnings.push(revisionBlocker);
+    }
     if (summary.notDelivered > 0) {
       warnings.push(
         `${summary.notDelivered} case(s) were not delivered and remain unverified.`
@@ -361,7 +553,6 @@ export function evaluateFixVerificationGate(
   }
 
   const noVerdictReasons = collectNoVerdictReasons({
-    replayed: summary.replayed,
     notDelivered: summary.notDelivered,
     inconclusive: summary.inconclusive,
     undelivered,
@@ -371,8 +562,13 @@ export function evaluateFixVerificationGate(
     failOnRefused: normalizedOptions.failOnRefused,
     twinsTotal: summary.twins.total,
     twinsNotRun: summary.twins.notRun,
+    twinsInconclusive: summary.twins.inconclusive,
+    notReplayed: summary.notReplayed,
   });
 
+  if (revisionBlocker) {
+    noVerdictReasons.push(revisionBlocker);
+  }
   if (noVerdictReasons.length > 0) {
     return {
       ...shared,

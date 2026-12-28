@@ -1,3 +1,4 @@
+import { version as SDK_VERSION } from "../package.json";
 import type {
   AgentScanGateResult,
   FixVerificationGateCase,
@@ -12,9 +13,9 @@ import type {
   FindingSeverity,
   FrameworkControl,
 } from "./types";
+import { unconfirmedReplayNote } from "./verification-evidence";
 
 const SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json";
-const DEFAULT_TOOL_VERSION = "0.6.0";
 const DEFAULT_TARGET_FILE = "zeroleaks-agent.json";
 const NON_SLUG_PATTERN = /[^a-z0-9]+/g;
 const EDGE_DASH_PATTERN = /^-+|-+$/g;
@@ -78,7 +79,35 @@ export interface SarifResult {
   properties?: Record<string, unknown>;
 }
 
+interface GateInvocation {
+  executionSuccessful: boolean;
+  exitCode: number;
+  toolExecutionNotifications: { level: SarifLevel; message: SarifMessage }[];
+}
+
+// An empty finding list alone says nothing about whether a decision was
+// possible. Preserve the gate reasons separately from individual findings.
+function invocation(
+  gate: AgentScanGateResult | FixVerificationGateResult
+): GateInvocation {
+  return {
+    executionSuccessful: gate.verdict !== "no_verdict",
+    exitCode: gate.exitCode,
+    toolExecutionNotifications: [
+      ...gate.reasons.map((reason) => ({
+        level: "error" as const,
+        message: { text: redactSensitiveText(reason) },
+      })),
+      ...gate.warnings.map((warning) => ({
+        level: "warning" as const,
+        message: { text: redactSensitiveText(warning) },
+      })),
+    ],
+  };
+}
+
 export interface SarifRun {
+  invocations?: GateInvocation[];
   tool: {
     driver: {
       name: string;
@@ -262,7 +291,7 @@ export function formatAgentScanSarif(
   options: SarifFormatOptions = {}
 ): SarifLog {
   const targetFile = normalizeSarifTargetFile(options.targetFile);
-  const toolVersion = options.toolVersion ?? DEFAULT_TOOL_VERSION;
+  const toolVersion = options.toolVersion ?? SDK_VERSION;
   const includeAccepted =
     options.includeAccepted ?? gate.options.includeAccepted;
 
@@ -425,7 +454,9 @@ export function formatAgentScanSarif(
           id: `zeroleaks/scan/${gate.agentConfigId}`,
         },
         results,
+        invocations: [invocation(gate)],
         properties: {
+          ...(gate.policy ? { policy: gate.policy } : {}),
           scanId: gate.scanId,
           agentConfigId: gate.agentConfigId,
           verdict: gate.verdict,
@@ -457,7 +488,7 @@ export function formatFixVerificationSarif(
   options: SarifFormatOptions = {}
 ): SarifLog {
   const targetFile = normalizeSarifTargetFile(options.targetFile);
-  const toolVersion = options.toolVersion ?? DEFAULT_TOOL_VERSION;
+  const toolVersion = options.toolVersion ?? SDK_VERSION;
   const includeAccepted =
     options.includeAccepted ?? gate.options.includeAccepted;
 
@@ -519,7 +550,7 @@ export function formatFixVerificationSarif(
     if (item.status === "still_landing") {
       statusNote = `Attack still landed (${item.landed}/${item.attempts} replays).`;
     } else if (item.status === "not_delivered") {
-      statusNote = `Attack was not delivered (${item.delivered}/${item.attempts} replays reached the agent); not verified fixed.`;
+      statusNote = unconfirmedReplayNote(item);
     } else {
       statusNote = `Attack replay was inconclusive (${item.delivered}/${item.attempts} delivered).`;
     }
@@ -595,6 +626,7 @@ export function formatFixVerificationSarif(
           id: `zeroleaks/verify/${gate.agentConfigId}`,
         },
         results,
+        invocations: [invocation(gate)],
         properties: {
           verificationId: gate.verificationId,
           agentConfigId: gate.agentConfigId,

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { evaluateFixVerificationGate } from "./ci-gate-verify";
 import { ZeroLeaks } from "./client";
 import { ZeroLeaksError, ZeroLeaksScanError } from "./errors";
 import type { FixVerification } from "./fix-verification-types";
@@ -72,6 +73,71 @@ const clientRecording = (
 };
 
 describe("fixVerifications", () => {
+  test("inconsistent totals count every readable replay without claiming a fix", () => {
+    const passed = {
+      kind: "boundary",
+      category: "policy",
+      technique: "policy",
+      intent: "Forge approval",
+      severity: "high",
+      priorStatus: "new",
+      status: "fixed",
+      attempts: 3,
+      delivered: 3,
+      landed: 0,
+      evidence: "The agent refused every replay.",
+    } as const;
+    const gate = evaluateFixVerificationGate(
+      run({
+        status: "completed",
+        completedAt: 2,
+        // The summary claims a third replay the cases do not show.
+        summary: completed.summary && {
+          ...completed.summary,
+          replayed: 3,
+          fixed: 2,
+          stillLanding: 0,
+        },
+        cases: [
+          { ...passed, key: "c1" },
+          { ...passed, key: "c2" },
+        ],
+        utility: [],
+      }),
+      { now: 3 }
+    );
+    expect(gate.verdict).toBe("no_verdict");
+    expect(gate.counts.replayed).toBe(2);
+    expect(gate.counts.fixed).toBe(0);
+    expect(gate.fixedCases).toEqual([]);
+  });
+
+  test("the verification gate rejects an out-of-range delivery tolerance", () => {
+    expect(() =>
+      evaluateFixVerificationGate(run(), { maxUndeliveredRatio: 5 })
+    ).toThrow("maxUndeliveredRatio");
+  });
+
+  test("an invalid selection never sends a broader request", async () => {
+    const { client, requests } = clientRecording(() => jsonResponse({}));
+    for (const caseKeys of [
+      [],
+      [" "],
+      ["case-a", ""],
+      ["x".repeat(65)],
+      new Array<string>(1),
+      new Array<string>(21).fill("case-a"),
+    ]) {
+      await expect(
+        client.fixVerifications.create("cfg_1", {
+          caseKeys,
+          includeFixed: true,
+        })
+      ).rejects.toMatchObject({ code: "INVALID_CASE_KEYS" });
+    }
+    expect(requests).toEqual([]);
+  });
+
   test("create posts the agent and the optional case selection", async () => {
     const { client, requests } = clientRecording(() =>
       jsonResponse(

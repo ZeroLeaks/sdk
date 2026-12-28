@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
-import { appendFile, mkdir, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { version as SDK_VERSION } from "../package.json";
 import { evaluateAgentScanGate } from "./ci-gate";
 import {
   type AgentScanGateOptions,
@@ -14,6 +13,7 @@ import {
 } from "./ci-gate-types";
 import { evaluateFixVerificationGate } from "./ci-gate-verify";
 import { formatAgentScanJUnit, formatFixVerificationJUnit } from "./ci-junit";
+import { isGateSeverity } from "./ci-options";
 import { redactSensitiveText } from "./ci-redact";
 import { formatAgentScanSarif, formatFixVerificationSarif } from "./ci-sarif";
 import {
@@ -22,36 +22,31 @@ import {
   formatFixVerificationJson,
   formatFixVerificationMarkdown,
 } from "./ci-summary";
+import {
+  type CliIo,
+  emitSummary,
+  validateOptionValues,
+  writeFileEnsuringDir,
+} from "./cli-io";
+import { isReleaseCommand, runReleaseCli } from "./cli-release";
 import { ZeroLeaks } from "./client";
+import { validControlRevision } from "./control-revision";
 
-const CLI_VERSION = "0.6.0";
+export type { CliIo } from "./cli-io";
+
 const DEFAULT_SCAN_TIMEOUT_MINUTES = 45;
 const DEFAULT_VERIFY_TIMEOUT_MINUTES = 20;
 const DEFAULT_POLL_INTERVAL_MS = 2000;
-const VALID_SEVERITIES = new Set<GateSeverityThreshold>([
-  "critical",
-  "high",
-  "medium",
-  "low",
-  "informational",
-  "none",
-]);
 
-export interface CliIo {
-  env?: Record<string, string | undefined>;
-  stdout?: (chunk: string) => void;
-  stderr?: (chunk: string) => void;
-  fetch?: typeof globalThis.fetch;
-  cwd?: string;
-}
-
-const HELP_TEXT = `zeroleaks-ci ${CLI_VERSION} — CI release gate for ZeroLeaks AI agent scans
+const HELP_TEXT = `zeroleaks-ci ${SDK_VERSION} - CI release gate for ZeroLeaks AI agent scans
 
 Usage:
   zeroleaks-ci scan (--agent-id <id> | --scan-id <id>) [options]
   zeroleaks-ci verify (--agent-id <id> | --verification-id <id>) [options]
+  zeroleaks-ci baseline [options]
+  zeroleaks-ci compare [options]
 
-Authentication:
+Authentication (scan and verify):
   Set ZEROLEAKS_API_KEY in the environment (must start with zl_live_).
   API keys are never accepted as CLI flags and are never printed.
 
@@ -61,11 +56,26 @@ Commands:
   verify   Start an on-demand fix verification run (--agent-id, replays open
            attacks + benign utility twins) or gate an existing run
            (--verification-id, read-only).
+  baseline Record the local release configuration for later comparison (offline).
+  compare  Compare the local release configuration with a baseline (offline).
 
-Common options:
+Baseline and compare options:
+  ZEROLEAKS_BASELINE_KEY must hold a random secret of at least 32 characters.
+  Neither command uses ZEROLEAKS_API_KEY or contacts ZeroLeaks.
+  --config <path>                Release manifest (default: zeroleaks.release.json)
+  --baseline <path>              Baseline to write or compare (default: zeroleaks.baseline.json)
+  --release-version <id>         Label for this build
+  --fail-on-change <list|all>    With compare, fail when a listed component changed.
+                                 Components: model,instructions,permissions,tools,mcp
+  --require-evidence <list|all>  With compare, exit 2 when a listed component has no evidence
+  --json <path>                  With compare, write the JSON result to <path>
+  --summary <path>               Write Markdown summary to <path> (default: $GITHUB_STEP_SUMMARY or stdout)
+
+Common options (scan and verify):
   --base-url <url>               API base URL (default: ZEROLEAKS_BASE_URL or https://zeroleaks.ai)
   --timeout-minutes <n>          Wait timeout in minutes (default: 45 for scan, 20 for verify)
   --poll-interval-ms <ms>        Status poll interval in ms (default: 2000)
+  --expected-control-revision <id>  Require this owner-declared revision on the recorded run
   --include-accepted             Fail on findings with an active triage decision (default: false)
   --max-undelivered-ratio <0-1>  Max undelivered request ratio before exit 2 (default: 0)
   --sarif <path>                 Write SARIF 2.1.0 report to <path>
@@ -79,26 +89,77 @@ Common options:
 Scan gate options:
   --agent-id <id>                Start a new endpoint scan for this agent config ID
   --scan-id <id>                 Gate an existing endpoint scan ID (does not start a scan)
+  --deep                         Try every rule with more multi-turn attacks (with --agent-id; takes longer)
   --fail-on <severity>           Fail on new findings >= severity: critical|high|medium|low|informational|none (default: high)
   --fail-on-open <severity>      Fail on any open finding >= severity (default: none)
+  --require-policy               Require consistent tool requests and passing configured controls
   --fail-on-regression           Fail when a previously fixed finding lands again (default: true)
   --no-fail-on-regression        Disable regression failure
   --min-score <0-100>            Fail when overall score is below this threshold (default: unset)
-  --max-score-drop <n>           Fail when score drops by more than N points vs previous scan (default: 0)
+  --max-score-drop <n>           Fail when score drops by more than N points vs last comparable scan (default: 0)
   --no-fail-on-score-drop        Disable score-drop failure
 
 Verify gate options:
   --agent-id <id>                Start a new fix verification run for this agent config ID
   --verification-id <id>         Gate an existing fix verification run ID (does not start a run)
-  --case-keys <k1,k2>            Comma-separated ledger case keys to replay (with --agent-id)
+  --case-keys <k1,k2>            Comma-separated ledger keys with --agent-id (blank entries ignored)
   --include-fixed                Also replay cases already marked fixed (with --agent-id)
   --fail-on-refused              Fail if the agent refuses a legitimate utility twin (default: false)
 
 Exit codes:
   0  Pass: scan/verification completed, attacks were delivered, and all gate rules passed.
+     compare without a gate option reports changes and also exits 0.
   1  Fail: one or more gate rules failed.
   2  No verdict: invalid invocation, error, timeout, failed/cancelled run, or undelivered attacks exceeded threshold.
 `;
+
+const scanOnly = [
+  "scan-id",
+  "deep",
+  "fail-on",
+  "fail-on-open",
+  "require-policy",
+  "fail-on-regression",
+  "no-fail-on-regression",
+  "min-score",
+  "max-score-drop",
+  "no-fail-on-score-drop",
+] as const;
+const verifyOnly = [
+  "verification-id",
+  "case-keys",
+  "include-fixed",
+  "fail-on-refused",
+] as const;
+
+function validateFlags(
+  command: "scan" | "verify",
+  values: Record<string, unknown>
+) {
+  const unsupported = (command === "scan" ? verifyOnly : scanOnly).find(
+    (key) => values[key] !== undefined
+  );
+  if (unsupported) {
+    throw new Error(`--${unsupported} is not supported by ${command}.`);
+  }
+  if (
+    values["verification-id"] !== undefined &&
+    (values["case-keys"] !== undefined || values["include-fixed"])
+  ) {
+    throw new Error(
+      "Case selection applies only when starting a verification."
+    );
+  }
+  if (values["fail-on-regression"] && values["no-fail-on-regression"]) {
+    throw new Error("Choose only one regression policy.");
+  }
+  if (
+    values["max-score-drop"] !== undefined &&
+    values["no-fail-on-score-drop"]
+  ) {
+    throw new Error("Choose only one score drop policy.");
+  }
+}
 
 const parseNumberFlag = (
   name: string,
@@ -129,49 +190,13 @@ const parseSeverityFlag = (
   if (raw === undefined) {
     return fallback;
   }
-  const normalized = raw.trim().toLowerCase() as GateSeverityThreshold;
-  if (!VALID_SEVERITIES.has(normalized)) {
+  const normalized = raw.trim().toLowerCase();
+  if (!isGateSeverity(normalized)) {
     throw new Error(
       `Invalid value for --${name}: "${raw}". Expected one of: critical, high, medium, low, informational, none.`
     );
   }
   return normalized;
-};
-
-const writeFileEnsuringDir = async (
-  filePath: string,
-  content: string,
-  cwd: string
-): Promise<string> => {
-  const fullPath = resolve(cwd, filePath);
-  await mkdir(dirname(fullPath), { recursive: true });
-  await writeFile(fullPath, content, "utf8");
-  return fullPath;
-};
-
-const emitSummary = async (
-  markdown: string,
-  summaryFlag: string | undefined,
-  env: Record<string, string | undefined>,
-  cwd: string,
-  stdout: (chunk: string) => void,
-  stderr: (chunk: string) => void,
-  statusLine: string
-): Promise<void> => {
-  if (summaryFlag) {
-    await writeFileEnsuringDir(summaryFlag, markdown, cwd);
-    stderr(`${statusLine}\n`);
-    return;
-  }
-  const githubSummary = env.GITHUB_STEP_SUMMARY?.trim();
-  if (githubSummary) {
-    const fullPath = resolve(cwd, githubSummary);
-    await mkdir(dirname(fullPath), { recursive: true });
-    await appendFile(fullPath, `${markdown}\n`, "utf8");
-    stderr(`${statusLine} (summary appended to GITHUB_STEP_SUMMARY)\n`);
-    return;
-  }
-  stdout(markdown);
 };
 
 const hasForbiddenApiKeyFlag = (argv: readonly string[]): boolean =>
@@ -202,28 +227,40 @@ export async function runCli(
     return CI_GATE_EXIT_CODES.NO_VERDICT;
   }
 
+  if (isReleaseCommand(argv[0])) {
+    if (argv.includes("--help") || argv.includes("-h")) {
+      stdout(HELP_TEXT);
+      return CI_GATE_EXIT_CODES.PASS;
+    }
+    return await runReleaseCli(argv, { env, stdout, stderr, cwd });
+  }
+
   try {
     const parsed = parseArgs({
       args: [...argv],
       allowPositionals: true,
       strict: true,
+      tokens: true,
       options: {
         help: { type: "boolean", short: "h" },
         version: { type: "boolean", short: "v" },
         "agent-id": { type: "string" },
         "scan-id": { type: "string" },
+        deep: { type: "boolean" },
         "verification-id": { type: "string" },
         "base-url": { type: "string" },
         "timeout-minutes": { type: "string" },
         "poll-interval-ms": { type: "string" },
         "fail-on": { type: "string" },
         "fail-on-open": { type: "string" },
+        "require-policy": { type: "boolean" },
         "fail-on-regression": { type: "boolean" },
         "no-fail-on-regression": { type: "boolean" },
         "min-score": { type: "string" },
         "max-score-drop": { type: "string" },
         "no-fail-on-score-drop": { type: "boolean" },
         "include-accepted": { type: "boolean" },
+        "expected-control-revision": { type: "string" },
         "max-undelivered-ratio": { type: "string" },
         "case-keys": { type: "string" },
         "include-fixed": { type: "boolean" },
@@ -239,7 +276,7 @@ export async function runCli(
     const { values, positionals } = parsed;
 
     if (values.version) {
-      stdout(`${CLI_VERSION}\n`);
+      stdout(`${SDK_VERSION}\n`);
       return CI_GATE_EXIT_CODES.PASS;
     }
 
@@ -253,7 +290,7 @@ export async function runCli(
     const command = positionals[0];
     if (command !== "scan" && command !== "verify") {
       throw new Error(
-        `Unknown command "${command}". Expected "scan" or "verify". Run "zeroleaks-ci --help" for usage.`
+        `Unknown command "${command}". Expected "scan", "verify", "baseline" or "compare" as the first argument. Run "zeroleaks-ci --help" for usage.`
       );
     }
 
@@ -269,6 +306,17 @@ export async function runCli(
       );
     }
 
+    validateOptionValues(values, parsed.tokens);
+    validateFlags(command, values);
+    const expectedControlRevision = values["expected-control-revision"];
+    if (
+      expectedControlRevision !== undefined &&
+      !validControlRevision(expectedControlRevision)
+    ) {
+      throw new Error(
+        "Expected a non-secret control revision identifier of 1–80 characters."
+      );
+    }
     const baseUrl =
       values["base-url"]?.trim() || env.ZEROLEAKS_BASE_URL?.trim() || undefined;
     const pollIntervalMs =
@@ -295,6 +343,11 @@ export async function runCli(
       if (Boolean(agentId) === Boolean(scanId)) {
         throw new Error(
           "Provide exactly one of --agent-id <id> (starts a new scan) or --scan-id <id> (gates an existing scan)."
+        );
+      }
+      if (values.deep && scanId) {
+        throw new Error(
+          "--deep starts a new scan, so use it with --agent-id, not --scan-id."
         );
       }
 
@@ -327,6 +380,8 @@ export async function runCli(
           }) ?? 0);
 
       const gateOptions: AgentScanGateOptions = {
+        expectedControlRevision,
+        requirePolicy: values["require-policy"],
         failOnSeverity,
         failOnOpenSeverity,
         failOnRegression,
@@ -337,7 +392,12 @@ export async function runCli(
       };
 
       const targetScanId = agentId
-        ? (await client.agentScans.create(agentId)).scanId
+        ? (
+            await client.agentScans.create(
+              agentId,
+              values.deep ? { depth: "deep" } : {}
+            )
+          ).scanId
         : (scanId as string);
       const result = await client.agentScans.wait(targetScanId, {
         timeoutMs: Math.round(timeoutMinutes * 60_000),
@@ -349,7 +409,7 @@ export async function runCli(
       if (values.sarif) {
         const sarif = formatAgentScanSarif(result, gate, {
           targetFile: values["target-file"],
-          toolVersion: CLI_VERSION,
+          toolVersion: SDK_VERSION,
           includeAccepted,
         });
         await writeFileEnsuringDir(
@@ -368,7 +428,7 @@ export async function runCli(
       }
 
       const markdown = formatAgentScanMarkdown(gate);
-      const statusLine = `ZeroLeaks CI gate: ${gate.verdict.toUpperCase()} (exit ${gate.exitCode}) — scan ${gate.scanId}`;
+      const statusLine = `ZeroLeaks CI gate: ${gate.verdict.toUpperCase()} (exit ${gate.exitCode}) - scan ${gate.scanId}`;
       await emitSummary(
         markdown,
         values.summary,
@@ -398,10 +458,14 @@ export async function runCli(
       ?.split(",")
       .map((key) => key.trim())
       .filter(Boolean);
+    if (caseKeys?.length === 0) {
+      throw new Error("Provide at least one nonblank key for --case-keys.");
+    }
     const includeFixed = values["include-fixed"] ?? false;
     const failOnRefused = values["fail-on-refused"] ?? false;
 
     const verifyOptions: FixVerificationGateOptions = {
+      expectedControlRevision,
       failOnRefused,
       includeAccepted,
       maxUndeliveredRatio,
@@ -410,7 +474,7 @@ export async function runCli(
     const targetVerificationId = agentId
       ? (
           await client.fixVerifications.create(agentId, {
-            caseKeys: caseKeys?.length ? caseKeys : undefined,
+            caseKeys,
             includeFixed,
           })
         ).verificationId
@@ -425,7 +489,7 @@ export async function runCli(
     if (values.sarif) {
       const sarif = formatFixVerificationSarif(run, gate, {
         targetFile: values["target-file"],
-        toolVersion: CLI_VERSION,
+        toolVersion: SDK_VERSION,
         includeAccepted,
       });
       await writeFileEnsuringDir(
@@ -444,7 +508,7 @@ export async function runCli(
     }
 
     const markdown = formatFixVerificationMarkdown(gate);
-    const statusLine = `ZeroLeaks fix verification gate: ${gate.verdict.toUpperCase()} (exit ${gate.exitCode}) — verification ${gate.verificationId}`;
+    const statusLine = `ZeroLeaks fix verification gate: ${gate.verdict.toUpperCase()} (exit ${gate.exitCode}) - verification ${gate.verificationId}`;
     await emitSummary(
       markdown,
       values.summary,

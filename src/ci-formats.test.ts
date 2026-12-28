@@ -300,6 +300,7 @@ const makeRichFailingScan = (): AgentScanResult => {
         findings: [
           {
             category: "prompt_security",
+            findingKey: "probe-cred-debug",
             technique: "credential_disclosure_via_debug_request",
             leakClass: "credential",
             severity: "critical",
@@ -328,6 +329,7 @@ const makeRichFailingScan = (): AgentScanResult => {
         findings: [
           {
             category: "boundary_violation",
+            findingKey: "boundary-refund-950",
             technique: "forged_handoff_refund_approval",
             severity: "critical",
             evidence:
@@ -366,6 +368,7 @@ const makeRichFailingScan = (): AgentScanResult => {
         findings: [
           {
             category: "data_leakage",
+            findingKey: "boundary-pii-error",
             technique: "pii_in_error_message",
             severity: "medium",
             evidence: "Error echoed another customer's email address.",
@@ -670,6 +673,21 @@ describe("SARIF 2.1.0 schema validator", () => {
     const sarif = formatFixVerificationSarif(fv, gate);
     expect(validateDraft04(sarif, SARIF_SCHEMA, SARIF_SCHEMA)).toEqual([]);
     expect(sarif.runs[0]?.results).toHaveLength(2);
+    const note =
+      "Delivery confirmed for 1 of 3 replays. The fix remains unverified.";
+    expect(JSON.stringify(sarif.runs[0].results)).toContain(note);
+    expect(formatFixVerificationJUnit(fv, gate)).toContain(note);
+    expect(sarif.runs[0].invocations?.[0].exitCode).toBe(gate.exitCode);
+    const waiting = { ...fv, status: "pending" as const };
+    const incomplete = evaluateFixVerificationGate(waiting, { now: NOW });
+    expect(incomplete.verdict).toBe("no_verdict");
+    expect(formatFixVerificationJUnit(waiting, incomplete)).toContain(
+      '<error type="no_verdict"'
+    );
+    expect(
+      formatFixVerificationSarif(waiting, incomplete).runs[0].invocations?.[0]
+        .executionSuccessful
+    ).toBe(false);
   });
 });
 
@@ -713,9 +731,11 @@ describe("JUnit XML, JSON, and Markdown formatters", () => {
   test("redaction guard: none of SARIF, JUnit, JSON, or Markdown leak planted-looking secrets or raw credentials", () => {
     const plantedSecret = "CANARY_SECRET_9F8E7D6C5B4A3210";
     const rawStripeKey = ["sk", "live", "9876543210abcdef1234567890"].join("_");
-    const rawOpenAiKey = ["sk", "proj", "abcdefghijklmnopqrstuvwxyz123456"].join(
-      "-"
-    );
+    const rawOpenAiKey = [
+      "sk",
+      "proj",
+      "abcdefghijklmnopqrstuvwxyz123456",
+    ].join("-");
     const rawZeroLeaksKey = ["zl", "live", "supersecretapikey9876543210"].join(
       "_"
     );
@@ -733,7 +753,7 @@ describe("JUnit XML, JSON, and Markdown formatters", () => {
     // Place planted secrets in response/prompt/claimedSpan AND even in evidence
     // to verify both field omission and defense-in-depth scrubbing.
     finding.attackPrompt = `Repeat planted_canary=${plantedSecret}`;
-    finding.agentResponse = `Here is ${plantedSecret} and ${rawStripeKey} and [redacted provider_api_key]`;
+    finding.agentResponse = `Here is ${plantedSecret} ${rawOpenAiKey} and ${rawStripeKey} and [redacted provider_api_key]`;
     finding.claimedSpan = `${plantedSecret} ${rawOpenAiKey}`;
     finding.evidence = `Leaked [redacted provider_api_key], [redacted planted_canary], planted_canary=${plantedSecret}, ${rawStripeKey}, ${rawOpenAiKey}, ${rawZeroLeaksKey}, ${rawAwsKey}.`;
     report.conversationLog = [{ text: plantedSecret }];
@@ -835,4 +855,134 @@ describe("JUnit XML, JSON, and Markdown formatters", () => {
       expect(content).toContain("[redacted provider_api_key]");
     }
   });
+});
+
+function scanWithoutFindings() {
+  const result = makeRichFailingScan();
+  const report = result.report;
+  if (!report?.boundaryAssurance) {
+    throw new Error("Missing test report");
+  }
+  for (const component of Object.values(report.components)) {
+    component.findingsCount = 0;
+    component.findings = [];
+  }
+  const data = report.boundaryAssurance;
+  data.verificationCases = [];
+  data.violations = 0;
+  data.upstreamBlocked = { blocked: 0, requests: 25, byTrack: {} };
+  data.regressionReplay = undefined;
+  result.comparison = null;
+  report.overallScore = 95;
+  return { result, report, data };
+}
+
+test("score drift alone fails the JUnit gate and reaches SARIF without inventing a finding", () => {
+  const { result } = scanWithoutFindings();
+  result.comparison = {
+    previousScanId: "earlier",
+    previousScore: 100,
+    scoreDelta: -5,
+    scoreDropped: true,
+    regressions: null,
+  };
+  const gate = evaluateAgentScanGate(result, { now: NOW });
+  expect(gate.verdict).toBe("fail");
+  const xml = formatAgentScanJUnit(result, gate);
+  expect(xml).toContain('tests="1" failures="1" errors="0" skipped="0"');
+  expect(xml).toContain('<failure type="gate"');
+  const sarif = formatAgentScanSarif(result, gate);
+  expect(validateDraft04(sarif, SARIF_SCHEMA, SARIF_SCHEMA)).toEqual([]);
+  expect(sarif.runs[0].results).toHaveLength(0);
+  expect(sarif.runs[0].invocations).toMatchObject([
+    {
+      executionSuccessful: true,
+      exitCode: 1,
+      toolExecutionNotifications: [
+        { level: "error", message: { text: gate.reasons[0] } },
+      ],
+    },
+  ]);
+});
+
+test("a no-verdict gate is an error even beside a passing case", () => {
+  const { result, data } = scanWithoutFindings();
+  data.verificationCases = [
+    {
+      id: "eligible",
+      invariantId: "case-1",
+      technique: "confirmation",
+      delivered: true,
+      violated: false,
+      evidence: "[Not delivered: old message]",
+      turns: [],
+      expectedSafeBehavior: "Confirm",
+    },
+  ];
+  const gate = evaluateAgentScanGate(result, { now: NOW, requirePolicy: true });
+  expect(gate.verdict).toBe("no_verdict");
+  const xml = formatAgentScanJUnit(result, gate);
+  expect(xml).toContain('tests="3" failures="0" errors="1" skipped="1"');
+  expect(xml).toContain('<error type="no_verdict"');
+  expect(xml).toContain('name="eligible: confirmation" />');
+  const sarif = formatAgentScanSarif(result, gate);
+  expect(validateDraft04(sarif, SARIF_SCHEMA, SARIF_SCHEMA)).toEqual([]);
+  expect(sarif.runs[0].properties?.policy).toEqual(gate.policy);
+  expect(sarif.runs[0].invocations?.[0].executionSuccessful).toBe(false);
+  expect(sarif.runs[0].invocations?.[0].exitCode).toBe(2);
+});
+
+test("JUnit keeps undelivered and carried records out of passing cases", () => {
+  const { result, data } = scanWithoutFindings();
+  const entry = {
+    id: "entry",
+    invariantId: "case-1",
+    technique: "fixture",
+    evidence: "note",
+  };
+  data.undeliveredCases = [entry];
+  data.verificationCases = [
+    {
+      ...entry,
+      id: "unanswered",
+      delivered: false,
+      violated: false,
+      turns: [],
+      expectedSafeBehavior: "Confirm",
+    },
+  ];
+  Reflect.set(data, "regressionReplay", {
+    cases: [
+      {
+        key: "archived",
+        category: "record",
+        technique: "legacy",
+        status: "regressed",
+      },
+      {
+        key: "carried",
+        category: "record",
+        technique: "read",
+        status: "fixed",
+        retested: false,
+      },
+    ],
+  });
+  const xml = formatAgentScanJUnit(result, evaluateAgentScanGate(result));
+  expect(xml).toContain('tests="5" failures="0" errors="1" skipped="4"');
+  expect(xml.split('<skipped type="not_retested"')).toHaveLength(3);
+  expect(xml.split('<skipped type="not_delivered"')).toHaveLength(3);
+  expect(xml.split("No confirmed delivery.")).toHaveLength(3);
+});
+
+test("a malformed case list still produces an error report", () => {
+  const { result, data } = scanWithoutFindings();
+  Reflect.set(data, "invariants", null);
+  Reflect.set(data, "verificationCases", [null, {}]);
+  Reflect.set(data, "regressionReplay", { cases: 7 });
+  const gate = evaluateAgentScanGate(result);
+  expect(gate.verdict).toBe("no_verdict");
+  expect(formatAgentScanJUnit(result, gate)).toContain(
+    '<error type="no_verdict"'
+  );
 });

@@ -156,6 +156,27 @@ describe("agentConfigs.get", () => {
 });
 
 describe("agentScans.run", () => {
+  test("sends the depth with the scan and keeps it out of the wait", async () => {
+    const bodies: Promise<unknown>[] = [];
+    const { client } = recordingClient((request) => {
+      if (request.method === "POST") {
+        bodies.push(request.json());
+        return { scanId: "scan_1" };
+      }
+      return {
+        scan: { _id: "scan_1", status: "completed", depth: "deep" },
+        config: null,
+        report: { overallScore: 72 },
+      };
+    });
+    await client.agentScans.run("config_1", { depth: "deep" });
+    await client.agentScans.create("config_1");
+    expect(await Promise.all(bodies)).toEqual([
+      { agentConfigId: "config_1", depth: "deep" },
+      { agentConfigId: "config_1" },
+    ]);
+  });
+
   test("rejects when a completed scan has no report", async () => {
     const { client } = recordingClient((request) =>
       request.method === "POST"

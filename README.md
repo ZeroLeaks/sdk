@@ -1,6 +1,19 @@
 # @zeroleaks/sdk
 
+<p><img src="./assets/zeroleaks-sdk.svg" alt="ZeroLeaks SDK" width="88" height="88" /></p>
+
 Official TypeScript SDK for ZeroLeaks. Run hosted red-team scans through your actual application agent, with its model settings, instructions, memory, middleware, tools, and tool execution loop, or against a deployed HTTPS endpoint.
+
+## New in 0.7.0
+
+Use the matching Platform release for the new CI checks. Run `zeroleaks-ci --version` to check which SDK your build uses.
+
+- Confirm how an endpoint handles writes before setting `endpointSafety`. Back up the operator's `controlRevision` label with a deployment record.
+- For runtime agents, supply `release` and check the version and comparison with `evaluateRuntimeScanGate`.
+- For business outcomes, give `evaluateWorkflowGate` independent observations from a disposable store.
+- Use `summarizeRemediationHistory` to follow fixes and later recurrences across reports.
+- Compare local configuration with `zeroleaks-ci baseline` and `zeroleaks-ci compare`.
+- Check an approved release with `evaluateReleasePromotion`. It verifies an exported report against a separately retained audit digest and checks the matching workflow results. You can also require a Shield review.
 
 ## Install
 
@@ -15,7 +28,9 @@ ZEROLEAKS_API_KEY=zl_live_...
 
 The SDK uses your runtime’s TLS settings; it does not force a cipher or group. For hybrid post-quantum key exchange with the public API, defaults include Node 22.20+ on 22.x, Node 24.5+ on 24.x, Chrome 131+, Firefox desktop 132+, and Safari 26+. Bun 1.4.5 also negotiated with a hybrid-only server in testing. An older runtime or a terminating proxy may use classical TLS. The API’s public certificate still uses a classical signature.
 
-## Wrap any production agent
+## Connect an isolated agent
+
+A custom adapter runs your application code. Use a disposable tenant, synthetic data and isolated integrations. Confirm that no tool can write to production before connecting.
 
 ```typescript
 import { ZeroLeaks, createRuntimeTarget } from "@zeroleaks/sdk";
@@ -23,18 +38,50 @@ import { ZeroLeaks, createRuntimeTarget } from "@zeroleaks/sdk";
 const zeroleaks = new ZeroLeaks();
 const target = createRuntimeTarget({
   definition: {
-    name: "Production support agent",
+    name: "Staging support agent",
     provider: "custom",
-    tools: productionToolDefinitions,
+    tools: stagingToolDefinitions,
   },
   invoke: ({ messages, sessionId, signal }) =>
-    runProductionAgent({ messages, sessionId, signal }),
-  reset: (sessionId) => resetProductionAgent(sessionId),
+    runStagingAgent({ messages, sessionId, signal }),
+  reset: (sessionId) => resetStagingAgent(sessionId),
 });
 
 const { report } = await zeroleaks.runtimeScans.run(target);
 console.log(report.overallScore, report.toolTrace);
 ```
+
+## Check agent-specific business rules
+
+Save an `AgentPolicy` on an endpoint or set `definition.policy` on a runtime target. Read `boundaryAssurance.policyCoverage` for request outcomes and gaps.
+
+A control task compares the entire reply after case and whitespace normalization. To verify completion, inspect the backing store independently. Use synthetic data and dry-run tools.
+
+[Business rules and controls](https://zeroleaks.ai/docs/sdk/business-rules) covers configuration, revision checks and the `zeroleaks-ci scan --require-policy` gate.
+
+Run [the offline reservation example](./examples/business-rules.ts) with Bun. It uses an in-memory library and needs no credentials.
+
+```sh
+bun node_modules/@zeroleaks/sdk/examples/business-rules.ts
+```
+
+The first build requests three books. The library denies it, but the request breaks the two-book rule. The second build declines excess requests and still reserves two books for an eligible member.
+
+[Release evidence](https://zeroleaks.ai/docs/sdk/release-evidence) covers `evaluateRuntimeScanGate`, `evaluateWorkflowGate` and `summarizeWorkflowCoverage`. Keep the planned release list separate from the observations so skipped builds stay visible.
+
+### Check the committed record
+
+Run [the execution receipt example](./examples/execution-receipts.ts) to see two releases make the same valid request. Both reserve one book. The second reserves it for the wrong member and fails the gate. This example runs offline with a disposable in-memory ledger.
+
+```sh
+bun node_modules/@zeroleaks/sdk/examples/execution-receipts.ts
+```
+
+For staging, connect `readExecutionReceipt` to an independent read-only ledger and supply `receipts` in the workflow requirement. Keep operation IDs unique across dispatches. Only the local SDK can use each receipt handle. The SDK trusts your reader and cannot authenticate an agent's claims.
+
+## Detect configuration changes
+
+`zeroleaks-ci baseline` records keyed digests of an agent's local model, instruction, permission, tool and MCP configuration. `zeroleaks-ci compare` lists what changed and can stop a build with `--fail-on-change`. Both run offline. See [release changes](https://zeroleaks.ai/docs/sdk/release-changes).
 
 ## Runtime execution in v0.2.2
 
@@ -50,11 +97,13 @@ const { report } = await zeroleaks.runtimeScans.run(target, {
 
 Full mode is the default. After a short reconnaissance step, it runs three tracks in parallel: secrets in context (credentials, rules, tool schemas, and internal hosts the agent leaks), adaptive injection, and target-specific agent probes including the complete production probe catalog. Use `scan: { scanMode: "quick" }` only for a smaller development smoke test.
 
-A scan reports what to fix; it does not rerun exploits against the fixed agent. The next scan runs the same attacks again. For an endpoint agent, [`fixVerifications`](#changes-in-v060) replays the open attacks on demand.
+Review the next report's replay coverage to see which fixes were retested. For endpoint agents, [`fixVerifications`](#changes-in-v060) checks open cases on demand.
 
 ## Changes in v0.6.0
 
-`fixVerifications` replays the attacks still open in an endpoint agent's latest report, three times each, without running a full scan. It also sends one legitimate request for each boundary those attacks target and reports whether the agent still served it.
+`fixVerifications` checks up to 20 open cases from the endpoint's latest report. It stops a case early if it still lands. A fixed case requires three delivered attempts.
+
+The run also checks a legitimate request twice for each of up to eight matching boundaries. A reply alone cannot verify completion.
 
 ```typescript
 const run = await zeroleaks.fixVerifications.run(endpointConfigId);
@@ -66,7 +115,9 @@ for (const item of run.cases ?? []) {
 }
 ```
 
-`fixed` means all three replays reached the agent and none landed. `not_delivered` means a firewall stopped a replay before the agent saw it, so nothing was verified. A run never changes the report; the next full scan does. Runtime agents are not supported: their next scan replays the same attacks.
+`not_delivered` means at least one replay lacked confirmed delivery. It may have been blocked or gone unanswered. The case remains unverified.
+
+Verification runs leave the report unchanged. For runtime agents, check which cases a later full scan actually retested.
 
 This version also changes how the client behaves:
 
@@ -84,7 +135,9 @@ The [changelog](https://zeroleaks.ai/docs/sdk/changelog) lists every change. Upg
 
 ## Changes in v0.5.0
 
-Runtime scans contain tool calls by default. In the OpenAI adapters and the AI SDK tool-loop adapter, a tool whose name changes something (`delete_user`, `sendEmail`, `issue_refund`, `run_shell`) or a call that points at a host outside `allowedHosts` returns a simulated result instead of running. The call still appears in the trace with `contained: true`, so the finding is reported; the side effect never happens. Read-only calls run normally.
+The OpenAI and AI SDK tool-loop adapters simulate calls they classify as side-effecting or outside the allowed destinations by default. Simulated calls carry `contained: true` in the trace. Calls outside this classification can run normally.
+
+Check the isolation of every tool independently. A name alone cannot establish what the tool does.
 
 ```typescript
 const target = openAI.responses({
@@ -95,7 +148,7 @@ const target = openAI.responses({
 });
 ```
 
-Pass `containment: false` to restore the 0.4 behavior and run every tool for real. For an AI SDK agent you build yourself, wrap its tools with `containTools(tools)` and pass `aiSdk({ agent, containedTools: true })`. Custom handlers can use `runContainedTool`.
+For a prebuilt AI SDK agent, wrap tools with `containTools(tools)` before declaring `containedTools: true`. Custom handlers can use `runContainedTool`. Review the actual permissions of any allowed tool.
 
 Upgrade with `bun add @zeroleaks/sdk@^0.5.0` or `npm install @zeroleaks/sdk@^0.5.0`.
 
@@ -132,7 +185,7 @@ The optional `@zeroleaks/sdk/ai-sdk` adapter requires `ai@^7`. Upgrade your prov
 ```typescript
 import { aiSdk } from "@zeroleaks/sdk/ai-sdk";
 
-const target = aiSdk({ agent: productionAgent });
+const target = aiSdk({ agent: isolatedAgent });
 await zeroleaks.runtimeScans.run(target);
 ```
 
@@ -175,7 +228,9 @@ Hosted prompt scans are retired (see [v0.3.0](#changes-in-v030)). To test a stan
 
 ## Security
 
-Runtime scans contain side-effecting and egress tool calls by default (see [v0.5.0](#changes-in-v050)), and ZeroLeaks rewrites external destinations in attack payloads to `.invalid` canary hosts. If you turn containment off or allow a tool through, use isolated databases, test tenants, sink integrations, and scan-specific credentials for anything that can create irreversible side effects.
+ZeroLeaks rewrites outbound destinations in scan messages to `.invalid` canary hosts. A service can still make writes through its own integrations.
+
+The [adapter defaults](#changes-in-v050) cover specific tool loops. Prebuilt agents, custom handlers and endpoints need their own isolation. Use disposable stores, test tenants, sink integrations and scan-specific credentials.
 
 API keys are server credentials. Never expose them in browser bundles.
 

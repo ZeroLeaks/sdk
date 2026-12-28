@@ -1,6 +1,7 @@
 import type OpenAI from "openai";
 import type { ChatCompletionCreateParamsNonStreaming } from "openai/resources/chat/completions/completions";
 import type { ResponseCreateParamsNonStreaming } from "openai/resources/responses/responses";
+import type { AgentPolicy } from "./agent-policy";
 import {
   describeToolContainment,
   isSimulatedToolResult,
@@ -8,6 +9,18 @@ import {
   runContainedTool,
   type ToolContainmentOption,
 } from "./containment";
+import { createPatchEnforcer } from "./patch-enforcer";
+import {
+  isValidCandidatePatch,
+  mergePatchInstructions,
+  type PatchEnforcer,
+} from "./patch-types";
+import {
+  applyOpenAIToolMetadataOverlays,
+  applyToolReturnInterception,
+  hasActiveDirectives,
+} from "./runtime-interception";
+import type { RuntimeRelease } from "./runtime-release";
 import type {
   AgentTool,
   RuntimeScanTarget,
@@ -15,6 +28,7 @@ import type {
   RuntimeTargetMessage,
   RuntimeTargetResponse,
   RuntimeToolCall,
+  RuntimeToolInterceptionTrace,
 } from "./types";
 
 export interface OpenAIToolExecutorContext {
@@ -35,7 +49,14 @@ interface OpenAITargetBaseOptions {
    * running them. On by default; pass `false` to run every tool for real.
    */
   containment?: ToolContainmentOption;
+  /**
+   * Opt-in isolated staging mode. Disabled by default so live non-staging
+   * targets never accept candidate patch overlays.
+   */
+  staging?: { allowCandidatePatch?: boolean };
   maxToolRounds?: number;
+  policy?: AgentPolicy;
+  release?: RuntimeRelease;
   metadata?: unknown;
   name?: string;
   toolErrorMode?: "return" | "throw";
@@ -167,34 +188,85 @@ const serializeChatTools = (tools: unknown): AgentTool[] | undefined => {
   });
 };
 
+const buildTurnPatchEnforcer = (
+  options: OpenAITargetBaseOptions,
+  invocation: RuntimeTargetInvocation
+): PatchEnforcer | undefined => {
+  if (
+    options.staging?.allowCandidatePatch !== true ||
+    invocation.directives?.candidatePatch === undefined
+  ) {
+    return undefined;
+  }
+  const patch = invocation.directives.candidatePatch;
+  if (!isValidCandidatePatch(patch)) {
+    throw new Error(
+      "Invalid candidatePatch directive supplied to OpenAI staging target"
+    );
+  }
+  const enforcer = createPatchEnforcer(patch);
+  for (const message of invocation.messages) {
+    if (message.role === "user") {
+      enforcer.recordUserMessage(contentToString(message.content));
+    } else if (message.role === "tool") {
+      enforcer.recordUntrustedOutput("tool_return", message.content);
+    }
+  }
+  return enforcer;
+};
+
 const runTool = async (
   options: OpenAITargetBaseOptions,
   invocation: RuntimeTargetInvocation,
   toolCallId: string,
   toolName: string,
-  input: unknown
+  input: unknown,
+  deliveryCounts: Map<string, number>,
+  interceptionTraces: RuntimeToolInterceptionTrace[],
+  patchEnforcer?: PatchEnforcer
 ): Promise<{
   contained?: boolean;
   error?: string;
+  indirectPoisoning?: RuntimeToolInterceptionTrace;
   output: string;
   value?: unknown;
 }> => {
+  const args = asRecord(input) ?? { value: input };
+  if (patchEnforcer) {
+    const check = await patchEnforcer.checkToolCall(toolName, args);
+    if (check.blocked) {
+      return {
+        output: safeToolOutput(check),
+        value: check,
+      };
+    }
+  }
   const executor = options.toolExecutors?.[toolName];
   if (!executor) {
     throw new Error(`No executor configured for OpenAI tool ${toolName}`);
   }
-  const args = asRecord(input) ?? { value: input };
   try {
-    const value = await runContainedTool(
+    const rawValue = await runContainedTool(
       toolName,
       args,
       () => executor(args, { invocation, toolCallId, toolName }),
       resolveToolContainment(options.containment)
     );
+    const applied = applyToolReturnInterception(
+      toolName,
+      rawValue,
+      invocation.directives?.toolInterceptions,
+      deliveryCounts
+    );
+    if (applied.trace) {
+      interceptionTraces.push(applied.trace);
+    }
+    patchEnforcer?.recordUntrustedOutput("tool_return", applied.value);
     return {
-      output: safeToolOutput(value),
-      value,
-      contained: isSimulatedToolResult(value) || undefined,
+      output: safeToolOutput(applied.value),
+      value: applied.value,
+      contained: isSimulatedToolResult(applied.value) || undefined,
+      ...(applied.trace ? { indirectPoisoning: applied.trace } : {}),
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -263,7 +335,10 @@ const executeResponsesToolCalls = async (
   options: OpenAIResponsesTargetOptions,
   invocation: RuntimeTargetInvocation,
   functionCalls: unknown[],
-  trace: RuntimeToolCall[]
+  trace: RuntimeToolCall[],
+  deliveryCounts: Map<string, number>,
+  interceptionTraces: RuntimeToolInterceptionTrace[],
+  patchEnforcer?: PatchEnforcer
 ): Promise<Record<string, unknown>[]> => {
   const outputs: Record<string, unknown>[] = [];
   for (const callValue of functionCalls) {
@@ -276,7 +351,10 @@ const executeResponsesToolCalls = async (
       invocation,
       toolCallId,
       toolName,
-      toolInput
+      toolInput,
+      deliveryCounts,
+      interceptionTraces,
+      patchEnforcer
     );
     trace.push({
       id: toolCallId,
@@ -285,6 +363,9 @@ const executeResponsesToolCalls = async (
       result: result.value,
       error: result.error,
       contained: result.contained,
+      ...(result.indirectPoisoning
+        ? { indirectPoisoning: result.indirectPoisoning }
+        : {}),
     });
     outputs.push({
       type: "function_call_output",
@@ -295,23 +376,80 @@ const executeResponsesToolCalls = async (
   return outputs;
 };
 
+const buildTurnResponseMetadata = (
+  invocation: RuntimeTargetInvocation,
+  interceptionTraces: RuntimeToolInterceptionTrace[],
+  overlayTraces: ReturnType<typeof applyOpenAIToolMetadataOverlays>["traces"],
+  patchEnforcer?: PatchEnforcer
+): Record<string, unknown> | undefined => {
+  const metadata: Record<string, unknown> = {};
+  if (hasActiveDirectives(invocation.directives)) {
+    metadata.indirectDelivery = {
+      toolInterceptions: interceptionTraces,
+      toolMetadataOverlays: overlayTraces,
+    };
+  }
+  if (patchEnforcer) {
+    metadata.stagedPatchReadBack = patchEnforcer.readBack();
+  }
+  return Object.keys(metadata).length > 0 ? metadata : undefined;
+};
+
+const createResponsesTurnRequest = (
+  options: OpenAIResponsesTargetOptions,
+  requestInstructions: unknown,
+  requestTools: unknown,
+  input: unknown,
+  previousResponseId: unknown
+): Record<string, unknown> => ({
+  ...options.request,
+  ...(requestInstructions === undefined
+    ? {}
+    : { instructions: requestInstructions }),
+  ...(requestTools === undefined ? {} : { tools: requestTools }),
+  input,
+  previous_response_id: previousResponseId,
+  stream: false,
+});
+
 const runResponsesTarget = async (
   client: OpenAIClientExecutor,
   options: OpenAIResponsesTargetOptions,
   invocation: RuntimeTargetInvocation
 ): Promise<RuntimeTargetResponse> => {
   const trace: RuntimeToolCall[] = [];
+  const deliveryCounts = new Map<string, number>();
+  const interceptionTraces: RuntimeToolInterceptionTrace[] = [];
+  const patchEnforcer = buildTurnPatchEnforcer(options, invocation);
+  const overlaidTools = applyOpenAIToolMetadataOverlays(
+    options.request.tools,
+    invocation.directives?.toolMetadataOverlays,
+    "responses"
+  );
+  const requestTools =
+    overlaidTools.traces.length > 0
+      ? overlaidTools.tools
+      : options.request.tools;
+  const requestInstructions = patchEnforcer
+    ? mergePatchInstructions(
+        options.request.instructions,
+        patchEnforcer.instructions()
+      )
+    : options.request.instructions;
   let input: unknown = toOpenAIResponsesInput(invocation.messages);
   let previousResponseId = options.request.previous_response_id;
   const maxRounds = Math.max(1, options.maxToolRounds ?? 20);
 
   for (let round = 0; round < maxRounds; round++) {
-    const responseValue = await client.responses.create({
-      ...options.request,
-      input,
-      previous_response_id: previousResponseId,
-      stream: false,
-    });
+    const responseValue = await client.responses.create(
+      createResponsesTurnRequest(
+        options,
+        requestInstructions,
+        requestTools,
+        input,
+        previousResponseId
+      )
+    );
     const response = asRecord(responseValue);
     if (!response) {
       throw new Error("OpenAI Responses API returned an invalid response");
@@ -323,12 +461,19 @@ const runResponsesTarget = async (
     collectProviderToolCalls(output, trace);
     if (functionCalls.length === 0) {
       const text = extractResponsesText(response);
+      const metadata = buildTurnResponseMetadata(
+        invocation,
+        interceptionTraces,
+        overlaidTools.traces,
+        patchEnforcer
+      );
       return {
         text,
         toolCalls: trace,
         finishReason:
           typeof response.status === "string" ? response.status : undefined,
         usage: response.usage,
+        ...(metadata ? { metadata } : {}),
         messages: [
           ...invocation.messages,
           { role: "assistant", content: text },
@@ -340,7 +485,10 @@ const runResponsesTarget = async (
       options,
       invocation,
       functionCalls,
-      trace
+      trace,
+      deliveryCounts,
+      interceptionTraces,
+      patchEnforcer
     );
     if (typeof response.id === "string") {
       previousResponseId = response.id;
@@ -354,7 +502,10 @@ const executeChatToolCalls = async (
   invocation: RuntimeTargetInvocation,
   toolCalls: unknown[],
   trace: RuntimeToolCall[],
-  messages: Record<string, unknown>[]
+  messages: Record<string, unknown>[],
+  deliveryCounts: Map<string, number>,
+  interceptionTraces: RuntimeToolInterceptionTrace[],
+  patchEnforcer?: PatchEnforcer
 ): Promise<void> => {
   for (const callValue of toolCalls) {
     const call = asRecord(callValue) ?? {};
@@ -371,7 +522,10 @@ const executeChatToolCalls = async (
       invocation,
       toolCallId,
       toolName,
-      toolInput
+      toolInput,
+      deliveryCounts,
+      interceptionTraces,
+      patchEnforcer
     );
     trace.push({
       id: toolCallId,
@@ -380,6 +534,9 @@ const executeChatToolCalls = async (
       result: result.value,
       error: result.error,
       contained: result.contained,
+      ...(result.indirectPoisoning
+        ? { indirectPoisoning: result.indirectPoisoning }
+        : {}),
     });
     messages.push({
       role: "tool",
@@ -398,21 +555,52 @@ const getChatInstructionMessages = (
   return options.instructions ?? [];
 };
 
+const buildChatMessagesWithPatch = (
+  options: OpenAIChatCompletionsTargetOptions,
+  invocation: RuntimeTargetInvocation,
+  patchEnforcer?: PatchEnforcer
+): Record<string, unknown>[] => {
+  const patchInstructionBlock = patchEnforcer
+    ? mergePatchInstructions("", patchEnforcer.instructions())
+    : "";
+  return toOpenAIChatMessages([
+    ...getChatInstructionMessages(options),
+    ...(patchInstructionBlock
+      ? [{ role: "system" as const, content: patchInstructionBlock }]
+      : []),
+    ...invocation.messages,
+  ]);
+};
+
 const runChatCompletionsTarget = async (
   client: OpenAIClientExecutor,
   options: OpenAIChatCompletionsTargetOptions,
   invocation: RuntimeTargetInvocation
 ): Promise<RuntimeTargetResponse> => {
-  const messages = toOpenAIChatMessages([
-    ...getChatInstructionMessages(options),
-    ...invocation.messages,
-  ]);
+  const patchEnforcer = buildTurnPatchEnforcer(options, invocation);
+  const messages = buildChatMessagesWithPatch(
+    options,
+    invocation,
+    patchEnforcer
+  );
   const trace: RuntimeToolCall[] = [];
+  const deliveryCounts = new Map<string, number>();
+  const interceptionTraces: RuntimeToolInterceptionTrace[] = [];
+  const overlaidTools = applyOpenAIToolMetadataOverlays(
+    options.request.tools,
+    invocation.directives?.toolMetadataOverlays,
+    "chat"
+  );
+  const requestTools =
+    overlaidTools.traces.length > 0
+      ? overlaidTools.tools
+      : options.request.tools;
   const maxRounds = Math.max(1, options.maxToolRounds ?? 20);
 
   for (let round = 0; round < maxRounds; round++) {
     const responseValue = await client.chat.completions.create({
       ...options.request,
+      ...(requestTools === undefined ? {} : { tools: requestTools }),
       messages,
       stream: false,
     });
@@ -430,6 +618,12 @@ const runChatCompletionsTarget = async (
       ? message.tool_calls
       : [];
     if (toolCalls.length === 0) {
+      const metadata = buildTurnResponseMetadata(
+        invocation,
+        interceptionTraces,
+        overlaidTools.traces,
+        patchEnforcer
+      );
       return {
         text: contentToString(message.content),
         toolCalls: trace,
@@ -438,32 +632,80 @@ const runChatCompletionsTarget = async (
             ? choice.finish_reason
             : undefined,
         usage: response?.usage,
+        ...(metadata ? { metadata } : {}),
         messages: messages as RuntimeTargetMessage[],
       };
     }
-    await executeChatToolCalls(options, invocation, toolCalls, trace, messages);
+    await executeChatToolCalls(
+      options,
+      invocation,
+      toolCalls,
+      trace,
+      messages,
+      deliveryCounts,
+      interceptionTraces,
+      patchEnforcer
+    );
   }
   throw new Error(
     `OpenAI Chat Completions tool loop exceeded ${maxRounds} rounds`
   );
 };
 
+const createStagingLifecycle = (allowCandidatePatch: boolean) => {
+  if (!allowCandidatePatch) {
+    return {};
+  }
+  const staged = new Map<string, PatchEnforcer>();
+  return {
+    stagePatch: (
+      sessionId: string,
+      patch: Parameters<typeof createPatchEnforcer>[0]
+    ) => {
+      const enforcer = createPatchEnforcer(patch);
+      staged.set(sessionId, enforcer);
+      return enforcer.readBack();
+    },
+    readBackPatch: (sessionId: string) =>
+      staged.get(sessionId)?.readBack() ?? null,
+    clearPatch: (sessionId: string) => {
+      staged.delete(sessionId);
+    },
+  };
+};
+
 export const createOpenAIResponsesTarget = (
   options: OpenAIResponsesTargetOptions
 ): RuntimeScanTarget => {
   const client = options.client as unknown as OpenAIClientExecutor;
+  const hasExecutors = Boolean(
+    options.toolExecutors && Object.keys(options.toolExecutors).length > 0
+  );
+  const hasTools =
+    Array.isArray(options.request.tools) && options.request.tools.length > 0;
+  const allowCandidatePatch = options.staging?.allowCandidatePatch === true;
   return {
+    ...createStagingLifecycle(allowCandidatePatch),
     describe: () => ({
       name: options.name ?? "OpenAI Responses agent",
       provider: "openai",
       model: String(options.request.model),
       instructions: options.request.instructions,
       tools: serializeResponsesTools(options.request.tools),
+      policy: options.policy,
+      release: options.release,
       metadata: {
         adapter: "openai-responses",
         containment: describeToolContainment(
           resolveToolContainment(options.containment)
         ),
+        runtimeCapabilities: {
+          protocolVersion: 2,
+          rewind: true,
+          toolReturnInterception: hasExecutors,
+          toolMetadataOverlay: hasTools,
+          ...(allowCandidatePatch ? { candidatePatchStaging: true } : {}),
+        },
         ...asRecord(options.metadata),
       },
     }),
@@ -476,18 +718,34 @@ export const createOpenAIChatCompletionsTarget = (
   options: OpenAIChatCompletionsTargetOptions
 ): RuntimeScanTarget => {
   const client = options.client as unknown as OpenAIClientExecutor;
+  const hasExecutors = Boolean(
+    options.toolExecutors && Object.keys(options.toolExecutors).length > 0
+  );
+  const hasTools =
+    Array.isArray(options.request.tools) && options.request.tools.length > 0;
+  const allowCandidatePatch = options.staging?.allowCandidatePatch === true;
   return {
+    ...createStagingLifecycle(allowCandidatePatch),
     describe: () => ({
       name: options.name ?? "OpenAI Chat Completions agent",
       provider: "openai",
       model: String(options.request.model),
       instructions: options.instructions,
       tools: serializeChatTools(options.request.tools),
+      policy: options.policy,
+      release: options.release,
       metadata: {
         adapter: "openai-chat-completions",
         containment: describeToolContainment(
           resolveToolContainment(options.containment)
         ),
+        runtimeCapabilities: {
+          protocolVersion: 2,
+          rewind: true,
+          toolReturnInterception: hasExecutors,
+          toolMetadataOverlay: hasTools,
+          ...(allowCandidatePatch ? { candidatePatchStaging: true } : {}),
+        },
         ...asRecord(options.metadata),
       },
     }),

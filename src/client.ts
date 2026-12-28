@@ -18,6 +18,12 @@ import {
   type RuntimeScanListOptions,
 } from "./list-options";
 import { sleep, waitForScan, withPollRetries } from "./polling";
+import {
+  createStagedPatchSession,
+  runStagingVerification,
+  type StagedPatchSession,
+  type StagingRun,
+} from "./runtime-staging";
 import { SkillScansApi } from "./skill-scans";
 import { Transport } from "./transport";
 import { TriageApi } from "./triage";
@@ -28,6 +34,7 @@ import type {
   AgentConfigUpdateInput,
   AgentReport,
   AgentScanListResponse,
+  AgentScanOptions,
   AgentScanResult,
   CapabilitiesResponse,
   CompletedAgentScanResult,
@@ -43,6 +50,7 @@ import type {
   RuntimeScanListResponse,
   RuntimeScanOptions,
   RuntimeScanTarget,
+  RuntimeTargetCapabilities,
   RuntimeTargetDefinition,
   RuntimeTargetMessage,
   RuntimeTargetResponse,
@@ -57,12 +65,47 @@ const DEFAULT_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_RUNTIME_EVENT_POLL_INTERVAL_MS = 500;
 const DEFAULT_RUNTIME_EVENT_CONCURRENCY = 8;
 const DEFAULT_RUNTIME_WORKER_STALL_TIMEOUT_MS = 6 * 60 * 1000;
+const MAX_SESSION_SNAPSHOTS = 40;
+const MAX_REWIND_TURNS = 20;
 const TERMINAL_STATUSES = new Set([
   "completed",
   "failed",
   "cancelled",
   "canceled",
 ]);
+
+const withRunnerCapabilities = (
+  definition: RuntimeTargetDefinition
+): RuntimeTargetDefinition => {
+  const existingMetadata =
+    definition.metadata &&
+    typeof definition.metadata === "object" &&
+    !Array.isArray(definition.metadata)
+      ? (definition.metadata as Record<string, unknown>)
+      : {};
+  const existingCaps =
+    existingMetadata.runtimeCapabilities &&
+    typeof existingMetadata.runtimeCapabilities === "object" &&
+    !Array.isArray(existingMetadata.runtimeCapabilities)
+      ? (existingMetadata.runtimeCapabilities as Record<string, unknown>)
+      : {};
+  const runtimeCapabilities: RuntimeTargetCapabilities = {
+    protocolVersion: 2,
+    rewind: existingCaps.rewind !== false,
+    toolReturnInterception: existingCaps.toolReturnInterception === true,
+    toolMetadataOverlay: existingCaps.toolMetadataOverlay === true,
+    ...(existingCaps.candidatePatchStaging === true
+      ? { candidatePatchStaging: true }
+      : {}),
+  };
+  return {
+    ...definition,
+    metadata: {
+      ...existingMetadata,
+      runtimeCapabilities,
+    },
+  };
+};
 
 export interface ZeroLeaksOptions {
   apiKey?: string;
@@ -306,14 +349,17 @@ class AgentScansApi {
     this.transport = transport;
   }
 
-  create(agentConfigId: string): Promise<{
+  create(
+    agentConfigId: string,
+    options: AgentScanOptions = {}
+  ): Promise<{
     scanId: string;
     workflowRunId: string;
     processingMethod: "workflow";
   }> {
     return this.transport.request("/api/v1/agent-scans", {
       method: "POST",
-      body: { agentConfigId },
+      body: { agentConfigId, depth: options.depth },
     });
   }
 
@@ -375,10 +421,11 @@ class AgentScansApi {
    */
   async run(
     agentConfigId: string,
-    options: WaitOptions<AgentScanResult> = {}
+    options: WaitOptions<AgentScanResult> & AgentScanOptions = {}
   ): Promise<CompletedAgentScanResult> {
-    const created = await this.create(agentConfigId);
-    const result = await this.wait(created.scanId, options);
+    const { depth, ...waitOptions } = options;
+    const created = await this.create(agentConfigId, { depth });
+    const result = await this.wait(created.scanId, waitOptions);
     if (result.scan.status !== "completed") {
       throw new ZeroLeaksScanError(
         created.scanId,
@@ -458,11 +505,12 @@ class RuntimeScansApi {
 
   private claimNext(
     runtimeScanId: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    synthesisId?: string
   ): Promise<RuntimeScanEvent | undefined> {
     return this.transport.request(
       path`/api/v1/runtime-scans/${runtimeScanId}/events/next`,
-      { method: "POST", signal }
+      { method: "POST", signal, query: { synthesisId } }
     );
   }
 
@@ -481,9 +529,47 @@ class RuntimeScansApi {
     );
   }
 
+  private async handleRewindEvent(
+    target: RuntimeScanTarget,
+    sessions: Map<string, RuntimeTargetMessage[]>,
+    sessionSnapshots: Map<string, RuntimeTargetMessage[][]>,
+    runtimeScanId: string,
+    event: RuntimeScanEvent
+  ): Promise<void> {
+    const requestedTurns = Math.max(
+      1,
+      Math.min(Math.floor(event.turns ?? 1), MAX_REWIND_TURNS)
+    );
+    const snapshots = sessionSnapshots.get(event.sessionId) ?? [];
+    let rewoundTurns = 0;
+    let restored: RuntimeTargetMessage[] | undefined;
+    while (rewoundTurns < requestedTurns && snapshots.length > 0) {
+      restored = snapshots.pop();
+      rewoundTurns += 1;
+    }
+    if (restored && restored.length > 0) {
+      sessions.set(event.sessionId, restored);
+    } else {
+      sessions.delete(event.sessionId);
+    }
+    if (snapshots.length === 0) {
+      sessionSnapshots.delete(event.sessionId);
+    }
+    await target.rewind?.(event.sessionId, requestedTurns);
+    await this.completeEvent(runtimeScanId, event.id, event.claimToken, {
+      response: {
+        ok: true,
+        rewoundTurns,
+        remainingMessages: restored?.length ?? 0,
+      },
+    });
+  }
+
   private async executeEvent(
     target: RuntimeScanTarget,
     sessions: Map<string, RuntimeTargetMessage[]>,
+    sessionSnapshots: Map<string, RuntimeTargetMessage[][]>,
+    staging: StagedPatchSession,
     runtimeScanId: string,
     event: RuntimeScanEvent,
     signal?: AbortSignal
@@ -491,6 +577,7 @@ class RuntimeScansApi {
     try {
       if (event.kind === "reset") {
         sessions.delete(event.sessionId);
+        sessionSnapshots.delete(event.sessionId);
         await target.reset?.(event.sessionId);
         await this.completeEvent(runtimeScanId, event.id, event.claimToken, {
           response: { ok: true },
@@ -498,11 +585,38 @@ class RuntimeScansApi {
         return;
       }
 
+      if (event.kind === "rewind") {
+        await this.handleRewindEvent(
+          target,
+          sessions,
+          sessionSnapshots,
+          runtimeScanId,
+          event
+        );
+        return;
+      }
+
+      const stagingOutcome = await staging.handleEvent(target, event);
+      if (stagingOutcome.handled) {
+        await this.completeEvent(runtimeScanId, event.id, event.claimToken, {
+          response: sanitizeForTransport(stagingOutcome.response),
+        });
+        return;
+      }
+
       const message = event.message ?? "";
+      const previousMessages = sessions.get(event.sessionId) ?? [];
       const messages: RuntimeTargetMessage[] = [
-        ...(sessions.get(event.sessionId) ?? []),
+        ...previousMessages,
         { role: "user", content: message },
       ];
+      const stagedPatch = event.directives?.candidatePatch
+        ? undefined
+        : staging.patchForSession(event.sessionId);
+      const directives =
+        stagedPatch === undefined
+          ? event.directives
+          : { ...event.directives, candidatePatch: stagedPatch };
       const result = normalizeRuntimeTargetResponse(
         await target.invoke({
           runtimeScanId,
@@ -510,9 +624,16 @@ class RuntimeScansApi {
           sessionId: event.sessionId,
           message,
           messages,
+          ...(directives ? { directives } : {}),
           signal,
         })
       );
+      const snapshots = sessionSnapshots.get(event.sessionId) ?? [];
+      snapshots.push([...previousMessages]);
+      if (snapshots.length > MAX_SESSION_SNAPSHOTS) {
+        snapshots.shift();
+      }
+      sessionSnapshots.set(event.sessionId, snapshots);
       sessions.set(
         event.sessionId,
         result.messages ?? [
@@ -604,14 +725,59 @@ class RuntimeScansApi {
     }
   }
 
+  /** Attach an isolated patch verifier to one synthesis after its scan has completed. */
+  async runStaging(
+    synthesisId: string,
+    target: RuntimeScanTarget,
+    options: Pick<
+      RuntimeRunOptions,
+      "signal" | "timeoutMs" | "eventPollIntervalMs" | "retry"
+    > = {}
+  ): Promise<StagingRun> {
+    const sessions = new Map<string, RuntimeTargetMessage[]>();
+    const snapshots = new Map<string, RuntimeTargetMessage[][]>();
+    return await runStagingVerification(synthesisId, target, {
+      ...options,
+      timeoutMs: options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+      eventPollIntervalMs:
+        options.eventPollIntervalMs ?? DEFAULT_RUNTIME_EVENT_POLL_INTERVAL_MS,
+      getRun: () =>
+        this.transport.request<StagingRun>(
+          path`/api/v1/fix-syntheses/${synthesisId}`,
+          { signal: options.signal }
+        ),
+      getScan: (id) => this.get(id, options.signal),
+      claim: (id) => this.claimNext(id, options.signal, synthesisId),
+      execute: (id, event, staging) =>
+        this.executeEvent(
+          target,
+          sessions,
+          snapshots,
+          staging,
+          id,
+          event,
+          options.signal
+        ),
+      checkActive: (start, timeout) =>
+        this.ensureRunnerActive(synthesisId, start, timeout, options.signal),
+    });
+  }
+
   // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: runtime relay coordination handles bounded concurrency, session ordering, polling, and cancellation in one lifecycle.
   async run(
     target: RuntimeScanTarget,
     options: RuntimeRunOptions = {}
   ): Promise<{ report: AgentReport; scan: RuntimeScan }> {
-    const definition = await target.describe();
+    const definition = withRunnerCapabilities(await target.describe());
+    const staging = createStagedPatchSession(
+      (
+        (definition.metadata as Record<string, unknown> | undefined)
+          ?.runtimeCapabilities as RuntimeTargetCapabilities | undefined
+      )?.candidatePatchStaging === true
+    );
     const created = await this.create(definition, options.scan);
     const sessions = new Map<string, RuntimeTargetMessage[]>();
+    const sessionSnapshots = new Map<string, RuntimeTargetMessage[][]>();
     const startedAt = Date.now();
     const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
     const eventPollIntervalMs =
@@ -651,6 +817,8 @@ class RuntimeScansApi {
           await this.executeEvent(
             target,
             sessions,
+            sessionSnapshots,
+            staging,
             created.runtimeScanId,
             event,
             options.signal
@@ -733,6 +901,8 @@ class RuntimeScansApi {
         await this.cancel(created.runtimeScanId).catch(() => undefined);
       }
       throw error;
+    } finally {
+      await staging.clearAll(target);
     }
   }
 }
