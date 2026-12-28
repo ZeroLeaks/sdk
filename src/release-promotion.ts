@@ -1,6 +1,7 @@
 import { CI_GATE_EXIT_CODES } from "./ci-gate-types";
 import { type ReleaseAnchor, verifyReleasePackage } from "./release-package";
 import { type RuntimeRelease, sameRelease } from "./runtime-release";
+import { matchesPin, type ShieldReceiptPin, validPin } from "./shield-receipt";
 import { evaluateWorkflowGate, type WorkflowGateInput } from "./workflow-gate";
 
 export interface ReleasePromotionInput {
@@ -10,6 +11,8 @@ export interface ReleasePromotionInput {
   workflows: WorkflowGateInput;
   /** Require a current member review with no gaps. This is never a proof of enforcement. */
   requireShieldReview?: boolean;
+  /** Pin an independently retained mcp-link descriptor, including selected tools. */
+  requireShieldReceipt?: ShieldReceiptPin;
 }
 
 function sameTarget(
@@ -57,11 +60,23 @@ export async function evaluateReleasePromotion(input: ReleasePromotionInput) {
     throw new TypeError("requireShieldReview must be a boolean.");
   }
   const { json, anchor, requireShieldReview } = input;
+  if (
+    input.requireShieldReceipt !== undefined &&
+    !validPin(input.requireShieldReceipt)
+  ) {
+    throw new TypeError(
+      "requireShieldReceipt must be a public Shield link descriptor."
+    );
+  }
+  const pin = input.requireShieldReceipt && {
+    ...input.requireShieldReceipt,
+    toolHashes: [...input.requireShieldReceipt.toolHashes],
+  };
   const release = { ...input.workflows.release };
   const workflows = evaluateWorkflowGate(input.workflows);
   const review = await verifyReleasePackage(json, anchor);
   // Parse only the exact immutable text authenticated above. Discard everything
-  // but the release binding and the current report's member attestation.
+  // but the release binding and the two distinct Shield evidence sources.
   const evidence =
     review.integrity === "matched"
       ? JSON.parse(json).bundle.evidence
@@ -69,7 +84,11 @@ export async function evaluateReleasePromotion(input: ReleasePromotionInput) {
   const matched = Boolean(evidence && sameTarget(evidence, release));
   const shield = matched ? shieldReview(evidence) : "absent";
   const decision = matched ? review.decision : "unknown";
+  const signedShield = Boolean(
+    matched && decision === "approved" && pin && matchesPin(evidence, pin)
+  );
   const summary = {
+    ...(pin ? { signedShield } : {}),
     workflows,
     review: { integrity: review.integrity, matched, decision },
     shield,
@@ -85,6 +104,7 @@ export async function evaluateReleasePromotion(input: ReleasePromotionInput) {
   if (
     decision !== "approved" ||
     !workflows.passed ||
+    (pin && !signedShield) ||
     (requireShieldReview && shield !== "reported_complete")
   ) {
     return {
