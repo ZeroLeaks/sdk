@@ -1,0 +1,67 @@
+{
+  "bundle": {
+    "evidence": {
+      "schema": "zeroleaks.release-evidence.v1",
+      "scanId": "library-scan-42",
+      "reportKind": "runtime",
+      "configuration": {
+        "agentId": "library",
+        "release": {
+          "agentId": "library",
+          "environment": "fixture",
+          "version": "build-42",
+          "permissionsRevision": "access-1"
+        },
+        "policyRevision": "checkout-2",
+        "declaredTools": ["reserve_copy"],
+        "rules": [["own-record", "reserve_copy"]]
+      },
+      "configurationSha256": "0e3a63712ee9da9777811405779c1f4e18bb2475a17700259d2f115054fc4b94",
+      "coverage": {
+        "percent": 100,
+        "held": 1,
+        "tested": 1,
+        "applicable": 1,
+        "violated": 0,
+        "not_delivered": 0,
+        "untested": 0
+      },
+      "review": {
+        "runtimeRelease": {
+          "agentId": "library",
+          "environment": "fixture",
+          "version": "build-42",
+          "permissionsRevision": "access-1"
+        },
+        "runtimeComparison": {
+          "status": "baseline",
+          "changed": []
+        },
+        "zeroAttacks": false,
+        "undeliveredCases": 0,
+        "undeliveredReplays": 0,
+        "undeliveredRequests": 0,
+        "failedControls": 0,
+        "violatedRules": 0,
+        "untestedRules": 0,
+        "inconclusiveControls": 0
+      },
+      "findings": [],
+      "openFindings": 0,
+      "limits": [],
+      "recommendation": "review"
+    },
+    "evidenceSha256": "1828bc0bc12fe18d3f8c169f5cd30a42692c75749e57db2082530482defc0785",
+    "workspaceAudit": true,
+    "reviews": [
+      {
+        "decision": "approve",
+        "recordedAt": 1767225600000,
+        "sequence": 18,
+        "evidenceSha256": "1828bc0bc12fe18d3f8c169f5cd30a42692c75749e57db2082530482defc0785"
+      }
+    ],
+    "historyTruncated": false
+  },
+  "packageSha256": "74c42f53c55565d20fa615a4de9e7df59122307b2f1fa1ce3da56601bed3f581"
+}

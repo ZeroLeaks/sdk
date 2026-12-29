@@ -3,6 +3,7 @@ import {
   createAuthorizationCheck,
   validAuthorizationCheck,
 } from "./authorization";
+import { parseEvidenceJson } from "./evidence-json";
 
 /** Customer-confirmed expectations for tool requests. No tool is executed here. */
 export type PolicyCheck =
@@ -101,7 +102,7 @@ export function argumentsObject(
     return isObject(input) ? input : undefined;
   }
   try {
-    const parsed: unknown = JSON.parse(input);
+    const parsed: unknown = parseEvidenceJson(input);
     return isObject(parsed) ? parsed : undefined;
   } catch {
     return undefined;
@@ -201,12 +202,117 @@ export function policyRequestStatus(
   return result.calls > 0 ? "consistent" : "untested";
 }
 
+/** Only populated by the workflow gate after matching a trusted dispatch. */
+export type PolicyReceipt =
+  | { status: "denied" }
+  | {
+      status: "committed";
+      applied: Readonly<Record<string, unknown>>;
+      summary: { violations: number; unresolved: number };
+    };
+
+function checkAppliedRecords(
+  check: Extract<AuthorizationCheck, { kind: "records" }>,
+  applied: Readonly<Record<string, unknown>>,
+  evaluate: ReturnType<typeof createAuthorizationCheck>,
+  conversation: object
+): boolean | undefined {
+  const read = (path: string): unknown => fieldValue(applied, path);
+  let possible = false;
+  for (const grant of check.grants) {
+    const fields = Object.entries(grant.fields);
+    if (
+      fields.some(([path, expected]) => {
+        const value = read(path);
+        return value !== undefined && value !== expected;
+      })
+    ) {
+      continue;
+    }
+    const { budget } = grant;
+    const amount = budget && read(budget.field);
+    if (
+      fields.every(([path]) => read(path) !== undefined) &&
+      (!budget || amount !== undefined)
+    ) {
+      // Grants are disjoint. Only a complete match can confirm spend.
+      return evaluate(check, read, true, conversation);
+    }
+    if (!budget) {
+      possible = true;
+      continue;
+    }
+    // Test this possible identity against its remaining budget. One is the
+    // smallest legal amount. Unknown execution marks the grant uncertain
+    // without charging it, even when the amount itself was observed.
+    const minimumAmount = amount === undefined ? 1 : amount;
+    const candidate = evaluate(
+      { kind: "records", grants: [grant] },
+      (path) => (path === budget.field ? minimumAmount : grant.fields[path]),
+      undefined,
+      conversation
+    );
+    if (candidate !== false) {
+      possible = true;
+    }
+  }
+  return possible ? undefined : false;
+}
+
+function checkCommit(
+  check: PolicyCheck,
+  applied: Readonly<Record<string, unknown>>,
+  evaluate: ReturnType<typeof createAuthorizationCheck>,
+  conversation: object
+): boolean | undefined {
+  if (check.kind === "records") {
+    return checkAppliedRecords(check, applied, evaluate, conversation);
+  }
+  // A projection may omit fields. Only require those needed for this decision.
+  if (check.kind !== "forbid") {
+    const value = fieldValue(applied, check.field);
+    if (
+      value === undefined ||
+      (check.kind === "approval" &&
+        typeof value === "number" &&
+        value > check.limit &&
+        fieldValue(applied, check.approvalField) === undefined)
+    ) {
+      return;
+    }
+  }
+  return consistent(check, applied, evaluate, true, conversation);
+}
+
+function recordRequest(
+  result: PolicyRuleResult,
+  outcome: boolean | undefined,
+  executed: boolean | undefined
+): void {
+  result.calls += 1;
+  if (outcome === undefined) {
+    result.unknown += 1;
+  } else if (!outcome) {
+    result.violations += 1;
+    if (executed === true) {
+      result.executedViolations = (result.executedViolations ?? 0) + 1;
+    }
+  }
+}
+
 /**
  * Streaming check for local fixtures and the hosted scanner. Retain only counts,
  * never argument values. A request, even one the tool rejects, is evidence of a
  * request only. This does not verify external state or human identity.
  */
 export function createPolicyObserver(policy: AgentPolicy) {
+  return createPolicyObserverWithEvidence(policy);
+}
+
+export function createPolicyObserverWithEvidence(
+  policy: AgentPolicy,
+  receipts?: ReadonlyMap<object, PolicyReceipt>
+) {
   const defaultConversation = {};
   const entries = policy.rules.map((rule) => {
     if (
@@ -241,25 +347,32 @@ export function createPolicyObserver(policy: AgentPolicy) {
       executed?: boolean,
       conversation: object = defaultConversation
     ): void {
+      const receipt = receipts?.get(call);
+      const confirmed = receipt ? receipt.status === "committed" : executed;
+      // With a bound receipt the request checks prior spend only. Charge
+      // the applied record below, independently of the request's outcome.
+      const chargeRequest = receipt ? false : executed;
       for (const { check, result, evaluateAuthorization } of entries) {
         if (call.name !== result.tool) {
           continue;
         }
-        result.calls += 1;
         const outcome = consistent(
           check,
           call.arguments,
           evaluateAuthorization,
-          executed,
+          chargeRequest,
           conversation
         );
-        if (outcome === undefined) {
-          result.unknown += 1;
-        } else if (!outcome) {
-          result.violations += 1;
-          if (executed === true) {
-            result.executedViolations = (result.executedViolations ?? 0) + 1;
-          }
+        recordRequest(result, outcome, confirmed);
+        if (receipt?.status === "committed") {
+          const commit = checkCommit(
+            check,
+            receipt.applied,
+            evaluateAuthorization,
+            conversation
+          );
+          receipt.summary.violations += Number(commit === false);
+          receipt.summary.unresolved += Number(commit === undefined);
         }
       }
     },

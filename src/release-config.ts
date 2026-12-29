@@ -3,6 +3,7 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { redactSensitiveText } from "./ci-redact";
 import { validControlRevision } from "./control-revision";
+import { parseEvidenceJson } from "./evidence-json";
 
 export const RELEASE_COMPONENTS = [
   "model",
@@ -213,7 +214,7 @@ function parseManifest(value: unknown): Manifest {
 /** Parser errors can quote the file, so they are replaced with this message. */
 function parseJson(text: string, where: string): unknown {
   try {
-    return JSON.parse(text);
+    return parseEvidenceJson(text);
   } catch {
     throw new Error(`${where} is not valid JSON.`);
   }

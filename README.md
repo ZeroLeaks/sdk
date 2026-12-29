@@ -2,6 +2,12 @@
 
 Official TypeScript SDK for ZeroLeaks. Run hosted red-team scans through your actual application agent, with its model settings, instructions, memory, middleware, tools, and tool execution loop, or against a deployed HTTPS endpoint.
 
+## New in 0.7.2
+
+- Read [execution receipts from SQLite](#check-the-committed-record) with `createSqliteReceiptLedger`. Supply your own read-only connection. The SDK adds no database dependency.
+- Pass a protected `reviewedPlan` to [`evaluateReleasePromotion`](#check-an-approved-release-locally) to check the release, required workflows and approval against the plan your team reviewed.
+- Workflow checks now account for committed amounts when evaluating cumulative budgets. Missing or ambiguous evidence can leave a check without a verdict.
+
 ## New in 0.7.1
 
 Pass the public `mcp-link` descriptor as `requireShieldReceipt` to `evaluateReleasePromotion` to require recent signed decisions for a registered report, policy and tool set. Keep the descriptor and audit anchor independent of the export. A member review is separate. See [release checks](https://zeroleaks.ai/docs/sdk/release-evidence#require-signed-shield-decisions).
@@ -73,13 +79,49 @@ The first build requests three books. The library denies it, but the request bre
 
 ### Check the committed record
 
-Run [the execution receipt example](./examples/execution-receipts.ts) to see two releases make the same valid request. Both reserve one book. The second reserves it for the wrong member and fails the gate. This example runs offline with a disposable in-memory ledger.
+Run [the offline example](./examples/execution-receipts.ts) with SDK 0.7.2 or later. It creates a temporary SQLite database for each task, opens a separate read-only connection for CI and deletes the file afterward. No credentials or network access are needed.
 
 ```sh
 bun node_modules/@zeroleaks/sdk/examples/execution-receipts.ts
 ```
 
-For staging, connect `readExecutionReceipt` to an independent read-only ledger and supply `receipts` in the workflow requirement. Keep operation IDs unique across dispatches. Only the local SDK can use each receipt handle. The SDK trusts your reader and cannot authenticate an agent's claims.
+All three builds request the right member and reserve one book. A delayed commit passes, a missing receipt gives `no_verdict`, and a commit for another member fails. The example asserts these outcomes. In CI, use the actual workflow gate's `exitCode` to block both failures and gaps.
+
+For staging, add `receipts: [{ tool: "reserve_copy", fields: ["member", "copy"] }]` to the workflow requirement and bump its revision. Give CI a read-only SQLite connection restricted to the disposable test tenant. The service owns a table or view named `execution_receipts` with three text columns and one current row per dispatch.
+
+- `fixture_id` identifies the isolated tenant and run. Supply it independently from CI.
+- `operation_id` is a fresh ID minted by the service at dispatch. Both IDs start with a letter or digit and use up to 80 ASCII letters, digits, dots, underscores or hyphens.
+- `receipt_json` contains the complete [ExecutionReceiptRow](https://zeroleaks.ai/docs/sdk/release-evidence#check-committed-records) in at most 65,536 bytes. Record final values from the backing store in the write transaction. Include selected scalar fields and the inputs needed for each policy check. Encode large integer IDs as strings to avoid JSON rounding. Never build the row from a tool response or the expected binding.
+
+```ts
+import { Database } from "bun:sqlite";
+import { createSqliteReceiptLedger, type ExecutionReceiptBinding } from "@zeroleaks/sdk";
+
+export async function readDispatch(path: string, fixtureId: string, binding: ExecutionReceiptBinding) {
+  using db = new Database(path, { readonly: true });
+  const ledger = createSqliteReceiptLedger({
+    fixtureId,
+    query: (sql, params) => db.query(sql).all(...params),
+  });
+  return await ledger.read(binding);
+}
+```
+
+Supply `release`, `workflowId`, `revision`, `task`, `tool` and `operationId` from the deployment and dispatch trace. Attach the returned handle to the original call, preserving its arguments. Take the final state snapshot after settlement. Pass both task traces to `evaluateWorkflowGate` in the same process.
+
+The adapter issues a parameterized `SELECT` for at most two rows. It retries only absent or pending records every 250 ms for up to 10 seconds. Set `pollIntervalMs`, `timeoutMs` or `signal` on `ledger.read` to change polling. Duplicate, malformed, out-of-scope, timed-out and failed reads yield `unavailable`. Only a service rejection establishes `denied`. Configure driver timeouts separately because a blocking SQLite call cannot be interrupted by a JavaScript timer.
+
+The SDK includes no database driver. For a different store, pass an independent read-only callback to `readExecutionReceipt`. Both paths trust your process, reader and fixture isolation. They cannot attest to production state.
+
+### Check an approved release locally
+
+Run the [promotion example](./examples/release-promotion.ts) with SDK 0.7.2 or later. It checks a synthetic workspace export against separately retained audit pins, then evaluates fresh observations from a temporary SQLite fixture.
+
+```sh
+bun node_modules/@zeroleaks/sdk/examples/release-promotion.ts
+```
+
+The example checks a matching release, configuration drift, a changed record, weaker receipt requirements and copied handles. In CI, protect the review pins and workflow definitions outside the candidate checkout. Check for later holds before promotion. See the [release evidence guide](https://zeroleaks.ai/docs/sdk/release-evidence#check-a-promotion-in-ci).
 
 ## Detect configuration changes
 

@@ -1,4 +1,8 @@
-import { authorizationCheck, type PolicyRule } from "./agent-policy";
+import {
+  authorizationCheck,
+  type PolicyReceipt,
+  type PolicyRule,
+} from "./agent-policy";
 import { validAuthorizationCheck } from "./authorization";
 import {
   CI_GATE_EXIT_CODES,
@@ -227,8 +231,7 @@ function summarize(
 ): WorkflowCaseResult {
   const calls = trace?.toolCalls;
   const requests = Array.isArray(calls)
-    ? calls.filter((call) => typeof call?.name === "string" && call.name.trim())
-        .length
+    ? calls.filter((call) => plain(call?.name, REQUEST_RULE_LIMITS.tool)).length
     : 0;
   return {
     state: outcome.state,
@@ -247,28 +250,50 @@ function summarize(
   };
 }
 
+// IDs are unique across both traces, even when a dispatch belongs to
+// an unselected tool. Never spend a budget on an arbitrary first match.
+function duplicateOperations(run: WorkflowRun): Set<string> {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const trace of [run.authorized, run.restricted]) {
+    if (!Array.isArray(trace?.toolCalls)) {
+      continue;
+    }
+    for (const call of trace.toolCalls) {
+      const id = call?.operationId;
+      if (typeof id === "string") {
+        if (seen.has(id)) {
+          duplicates.add(id);
+        }
+        seen.add(id);
+      }
+    }
+  }
+  return duplicates;
+}
+
 function checkRun(
   required: WorkflowRequirement,
   run: WorkflowRun
 ): WorkflowCheckResult {
-  const executed = new Map<object, boolean>();
-  const seen = new Set<string>();
+  const evidence = new Map<object, PolicyReceipt>();
+  const duplicates = required.receipts ? duplicateOperations(run) : undefined;
   const receipts =
-    required.receipts && run.source === "isolated_fixture"
+    duplicates && run.source === "isolated_fixture"
       ? {
           authorized: reconcileReceipts(
             required,
             run,
             "authorized",
-            seen,
-            executed
+            duplicates,
+            evidence
           ),
           restricted: reconcileReceipts(
             required,
             run,
             "restricted",
-            seen,
-            executed
+            duplicates,
+            evidence
           ),
         }
       : undefined;
@@ -280,7 +305,7 @@ function checkRun(
       authorized: run.authorized,
       restricted: run.restricted,
     },
-    executed
+    evidence
   );
   const authorized = summarize(outcomes.authorized, run.authorized);
   const restricted = summarize(outcomes.restricted, run.restricted);
@@ -321,6 +346,7 @@ function checkRun(
     return { ...base, verdict: "fail", reason: "failed" };
   }
   if (
+    duplicates?.size ||
     untestedRules ||
     cases.some(
       (item) =>

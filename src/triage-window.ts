@@ -1,3 +1,5 @@
+import { recordOf } from "./report-delivery";
+
 /** Time bounds shared by write validation, live report reads and offline CI. */
 const days = 365;
 export const acceptedRiskLifetime = {
@@ -36,4 +38,62 @@ export function withinTriageWindow(
     expiresAt > Math.max(now, start) &&
     expiresAt - start <= acceptedRiskLifetime.milliseconds
   );
+}
+
+function activeTriage(
+  value: unknown,
+  now: number,
+  clock: "runner" | "server"
+): boolean {
+  const row = recordOf(value);
+  return Boolean(
+    row &&
+      typeof row.status === "string" &&
+      typeof row.decidedAt === "number" &&
+      (row.expiresAt === undefined || typeof row.expiresAt === "number") &&
+      withinTriageWindow(
+        {
+          status: row.status,
+          decidedAt: row.decidedAt,
+          expiresAt: row.expiresAt,
+        },
+        now,
+        clock
+      )
+  );
+}
+
+/** The group summary cannot stand in for a decision on every observation. */
+export function currentFindingTriage(
+  value: unknown,
+  now: number,
+  clock: "runner" | "server"
+): boolean {
+  const finding = recordOf(value);
+  if (
+    !(
+      finding &&
+      activeTriage(finding.triage, now, clock) &&
+      Array.isArray(finding.keys) &&
+      finding.keys.length &&
+      Array.isArray(finding.observations)
+    )
+  ) {
+    return false;
+  }
+  const keys = new Set(finding.keys);
+  const covered = new Set<string>();
+  for (const observation of finding.observations) {
+    const key = observation?.key;
+    if (
+      typeof key !== "string" ||
+      !key ||
+      !keys.has(key) ||
+      !activeTriage(observation.triage, now, clock)
+    ) {
+      return false;
+    }
+    covered.add(key);
+  }
+  return covered.size === finding.keys.length;
 }

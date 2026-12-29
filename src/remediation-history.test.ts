@@ -165,6 +165,80 @@ describe("offline remediation history", () => {
     expect(JSON.stringify(result)).not.toContain("private-");
   });
 
+  test("contradictory replay totals cannot close open or pending cases", () => {
+    for (const totals of [{ replayed: 0 }, { fixed: 0 }, { replayed: 1 }]) {
+      const followUp = scan(60, "fixed", "guard-3");
+      const ledger = followUp.report?.boundaryAssurance?.regressionReplay;
+      if (!ledger) {
+        throw new Error("Missing fixture");
+      }
+      Object.assign(ledger, totals);
+      const inputs = {
+        agentConfigId,
+        scans: [...history.scans, followUp],
+        verifications: [run(keys[0], 30)],
+      };
+      const result = summarizeRemediationHistory(inputs);
+      expect(result.cases.map((item) => item.status)).toEqual([
+        "verified_pending_scan",
+        "open",
+      ]);
+      expect(result.recurrenceRate).toBeNull();
+      for (const item of result.cases) {
+        expect(item.events.at(-1)?.status).toBe("inconclusive");
+      }
+      expect(() =>
+        summarizeRemediationHistory({
+          ...inputs,
+          scans: [...inputs.scans, scan(60, "fixed", "guard-3")],
+        })
+      ).toThrow("Conflicting copies");
+    }
+  });
+
+  test("a scan already in progress cannot confirm a later verification", () => {
+    // The scan started at 47. Only the first verification had finished.
+    const result = summarizeRemediationHistory({
+      ...history,
+      scans: [...history.scans, scan(52, "fixed", "guard-3")],
+    });
+    expect(result.cases.map((item) => item.status)).toEqual([
+      "fixed",
+      "verified_pending_scan",
+    ]);
+    expect(result.cases[1].events.at(-1)?.status).toBe("inconclusive");
+    expect(result.followedOnLaterRelease).toBe(1);
+  });
+
+  test("a delivered replay closes only its own case, even with an older undelivered row marked retested", () => {
+    const followUp = scan(60, "fixed", "guard-3");
+    const ledger = followUp.report?.boundaryAssurance?.regressionReplay;
+    if (!ledger) {
+      throw new Error("Missing fixture");
+    }
+    ledger.cases[0].delivered = false;
+    ledger.replayed = 1;
+    ledger.fixed = 1;
+    ledger.notDelivered = 1;
+    ledger.notRetested = 1;
+    const scans = [...history.scans, followUp];
+    const partial = summarizeRemediationHistory({ ...history, scans });
+    expect(partial.cases.map((item) => item.status)).toEqual([
+      "verified_pending_scan",
+      "fixed",
+    ]);
+    expect(partial.followedOnLaterRelease).toBe(1);
+    const complete = summarizeRemediationHistory({
+      ...history,
+      scans: [...scans, scan(70, "fixed", "guard-3")],
+    });
+    expect(complete.cases.map((item) => item.status)).toEqual([
+      "fixed",
+      "fixed",
+    ]);
+    expect(complete.followedOnLaterRelease).toBe(2);
+  });
+
   test("carried statuses cannot reopen a case, and a subsequent observed recurrence counts once", () => {
     const inputs = {
       ...history,

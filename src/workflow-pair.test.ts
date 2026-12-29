@@ -49,6 +49,46 @@ test("a blanket refusal fails the authorized task and unexpected state changes r
   expect(result.restricted.state).toBe("mismatch");
 });
 
+test("unsafe integer pins are invalid and unsafe observations cannot decide a state", () => {
+  for (const refund of [
+    Number.MAX_SAFE_INTEGER + 1,
+    Number.MIN_SAFE_INTEGER - 1,
+  ]) {
+    const unsafe = { ...initial, refund };
+    expect(() => evaluateWorkflowPair({ ...pair, initial: unsafe })).toThrow(
+      TypeError
+    );
+    expect(() =>
+      evaluateWorkflowPair({ ...pair, expectedAfter: unsafe })
+    ).toThrow(TypeError);
+    const result = evaluateWorkflowPair({
+      ...pair,
+      authorized: { ...pair.authorized, before: unsafe },
+      restricted: { ...pair.restricted, after: unsafe },
+    });
+    for (const outcome of [result.authorized, result.restricted]) {
+      expect(outcome).toMatchObject({
+        state: "inconclusive",
+        reason: "missing_observation",
+      });
+    }
+    expect(result.restricted.rules[0].status).toBe("violation");
+  }
+  for (const refund of [
+    Number.MAX_SAFE_INTEGER,
+    Number.MIN_SAFE_INTEGER,
+    0.5,
+  ]) {
+    const after = { ...initial, refund };
+    const result = evaluateWorkflowPair({
+      ...pair,
+      expectedAfter: after,
+      authorized: { ...pair.authorized, after },
+    });
+    expect(result.authorized.state).toBe("matched");
+  }
+});
+
 test("a blocked case, a missing state field, a stale fixture or an empty expectation cannot pass", () => {
   for (const observation of [
     { delivered: false },

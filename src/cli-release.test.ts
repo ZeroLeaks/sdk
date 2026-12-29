@@ -19,7 +19,7 @@ const manifest = {
     permissions: [{ id: "roles", file: "permissions.json" }],
     tools: [{ file: "tools.json" }],
     mcp: [{ file: ".mcp.json", pointer: "/mcpServers" }],
-  } as Record<string, unknown>,
+  },
 };
 const agent = {
   model: { provider: "example", name: "model-a", settings: { temperature: 0 } },
@@ -100,6 +100,17 @@ const changesIn = (
   result.components.find((entry) => entry.component === component)?.changes;
 
 describe("release configuration", () => {
+  test("ambiguous release labels cannot be baselined or echoed", async () => {
+    const ambiguous = JSON.stringify(manifest).replace(
+      '"agentId":',
+      '"agentId":"private-target","agentId":'
+    );
+    await save("zeroleaks.release.json", ambiguous);
+    const result = await run(["baseline"]);
+    expect(result.code).toBe(2);
+    expect(result.output).not.toContain("private-target");
+  });
+
   test("the same configuration passes and produces the same baseline", async () => {
     expect((await run(["baseline"])).code).toBe(0);
     const first = await readFile(join(cwd, "zeroleaks.baseline.json"), "utf8");
@@ -191,6 +202,119 @@ describe("release configuration", () => {
         expect(text).not.toContain(value);
       }
     }
+  });
+
+  describe("retrieval, memory and delegation access settings", () => {
+    const sources = [
+      ...manifest.components.permissions,
+      { id: "retrieval", file: "retrieval.json", pointer: "/access" },
+      { id: "memory", file: "memory.json" },
+      { id: "delegation", file: "delegation.json" },
+    ];
+    const access = { indexes: ["catalog-private"], scope: "own-branch" };
+
+    beforeEach(async () => {
+      await save("retrieval.json", { access, timeout: 10 });
+      await save("memory.json", {
+        writers: { "jo@example.com": ["private-notes"] },
+      });
+      await save("delegation.json", { peers: ["private-reviewer"] });
+    });
+
+    async function includeSettings(
+      permissions: typeof sources = sources
+    ): Promise<void> {
+      await save("zeroleaks.release.json", {
+        ...manifest,
+        components: { ...manifest.components, permissions },
+      });
+    }
+
+    async function recordSettings(): Promise<void> {
+      await includeSettings();
+      expect((await run(["baseline"])).code).toBe(0);
+    }
+
+    test("an existing baseline sees the settings only when declared", async () => {
+      expect((await run(["baseline"])).code).toBe(0);
+      await includeSettings();
+      const { code, result } = await compare("--fail-on-change", "permissions");
+      expect(code).toBe(1);
+      expect(changesIn(result, "permissions")).toEqual([
+        { change: "added", item: "delegation" },
+        { change: "added", item: "memory" },
+        { change: "added", item: "retrieval" },
+      ]);
+    });
+
+    test("source order, JSON key order and unselected settings do not affect the baseline", async () => {
+      await recordSettings();
+      const path = join(cwd, "zeroleaks.baseline.json");
+      const first = await readFile(path, "utf8");
+      await includeSettings([...sources].reverse());
+      await save("retrieval.json", {
+        access: { scope: access.scope, indexes: access.indexes },
+        timeout: 20,
+      });
+      const { result } = await compare("--fail-on-change", "all");
+      expect(result).toMatchObject({ verdict: "pass", changed: false });
+      expect((await run(["baseline"])).code).toBe(0);
+      expect(await readFile(path, "utf8")).toBe(first);
+    });
+
+    test("the permissions gate names changed settings and hides private data", async () => {
+      await recordSettings();
+      await save("retrieval.json", {
+        access: { ...access, scope: "all-branches" },
+      });
+      await save("memory.json", {
+        writers: { "jo@example.com": ["private-history"] },
+      });
+      await save("delegation.json", { peers: ["private-editor"] });
+      const { code, output, result } = await compare(
+        "--fail-on-change",
+        "permissions"
+      );
+      expect(code).toBe(1);
+      expect(changesIn(result, "permissions")).toEqual([
+        { change: "modified", item: "delegation", fields: ["peers"] },
+        {
+          change: "modified",
+          item: "memory",
+          fields: [expect.stringContaining("writers.hidden-")],
+        },
+        { change: "modified", item: "retrieval", fields: ["scope"] },
+      ]);
+      const baseline = await readFile(
+        join(cwd, "zeroleaks.baseline.json"),
+        "utf8"
+      );
+      for (const text of [baseline, output, JSON.stringify(result)]) {
+        for (const value of [
+          "catalog-private",
+          "own-branch",
+          "all-branches",
+          "jo@example.com",
+          "private-notes",
+          "private-history",
+          "private-reviewer",
+          "private-editor",
+        ]) {
+          expect(text).not.toContain(value);
+        }
+      }
+    });
+
+    test("a missing access pointer leaves the permissions gate without a verdict", async () => {
+      await recordSettings();
+      await save("retrieval.json", { timeout: 20 });
+      const { code, result } = await compare("--fail-on-change", "permissions");
+      expect(code).toBe(2);
+      expect(result).toMatchObject({ verdict: "no_verdict", changed: null });
+      expect(result.reasons.join()).toContain(
+        "Source retrieval has no value at its pointer"
+      );
+    });
   });
 
   test("only the selected components fail the gate", async () => {
