@@ -92,12 +92,18 @@ export {
 } from "./errors";
 export {
   type ExecutionReceipt,
+  type ExecutionReceiptBinding,
   type ExecutionReceiptOptions,
   type ExecutionReceiptRequirement,
   type ExecutionReceiptRow,
   type ExecutionReceiptSummary,
   readExecutionReceipt,
 } from "./execution-receipt";
+export {
+  createSqliteReceiptLedger,
+  type ExecutionReceiptLedger,
+  type SqliteReceiptLedgerOptions,
+} from "./execution-receipt-sqlite";
 export type {
   AgentConfigListOptions,
   AgentScanListOptions,

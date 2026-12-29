@@ -321,8 +321,12 @@ try {
     console.info(`${label}: root types resolve and a type error is reported.`);
   }
 
-  // Both examples use in-memory stores with no network or credentials.
-  for (const file of ["business-rules.ts", "execution-receipts.ts"]) {
+  // These examples use disposable local stores with no network or credentials.
+  for (const file of [
+    "business-rules.ts",
+    "execution-receipts.ts",
+    "release-promotion.ts",
+  ]) {
     await run(
       "bun",
       [join(cwd, "node_modules", manifest.name, "examples", file)],
@@ -330,7 +334,7 @@ try {
     );
   }
   console.info(
-    "The packaged reservation and execution receipt examples match their expected decisions."
+    "The packaged reservation, execution receipt and release promotion examples match their expected decisions."
   );
 
   // The SDK can also be published from a checkout without the platform docs.

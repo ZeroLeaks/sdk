@@ -1,7 +1,7 @@
 import {
   argumentsObject,
-  createPolicyObserver,
   fieldValue,
+  type PolicyReceipt,
 } from "./agent-policy";
 import {
   isPlainPolicyText,
@@ -27,7 +27,8 @@ export interface ExecutionReceiptRequirement {
   fields: readonly string[];
 }
 
-interface ReceiptBinding {
+/** Expected identity from the release manifest and dispatch trace. */
+export interface ExecutionReceiptBinding {
   release: RuntimeRelease;
   workflowId: string;
   revision: string;
@@ -38,7 +39,7 @@ interface ReceiptBinding {
 }
 
 /** Read from a trusted fixture ledger, independently of the agent and its tools. */
-export type ExecutionReceiptRow = ReceiptBinding & {
+export type ExecutionReceiptRow = ExecutionReceiptBinding & {
   source: "isolated_fixture";
 } & (
     | { status: "pending" | "denied" }
@@ -105,7 +106,13 @@ export function validateReceiptRequirements(
       fields.length > REQUEST_RULE_LIMITS.rules ||
       new Set(fields).size !== fields.length ||
       !Array.from(fields).every(
-        (field) => typeof field === "string" && isPolicyField(field)
+        (field) =>
+          typeof field === "string" &&
+          isPolicyField(field) &&
+          !fields.some(
+            (other) =>
+              typeof other === "string" && other.startsWith(`${field}.`)
+          )
       )
     ) {
       throw new TypeError("Supply unique receipt tools and valid field paths.");
@@ -114,20 +121,45 @@ export function validateReceiptRequirements(
   }
 }
 
-function validRow(row: ExecutionReceiptRow): boolean {
+function validBinding(binding: ExecutionReceiptBinding): boolean {
+  return (
+    isRuntimeRelease(binding?.release) &&
+    isReleaseIdentifier(binding.workflowId) &&
+    isReleaseIdentifier(binding.revision) &&
+    isReleaseIdentifier(binding.operationId) &&
+    validTool(binding.tool) &&
+    (binding.task === "authorized" || binding.task === "restricted")
+  );
+}
+
+function sameBinding(
+  a: ExecutionReceiptBinding,
+  b: ExecutionReceiptBinding
+): boolean {
+  return (
+    a.operationId === b.operationId &&
+    a.workflowId === b.workflowId &&
+    a.revision === b.revision &&
+    a.task === b.task &&
+    a.tool === b.tool &&
+    sameRelease(a.release, b.release)
+  );
+}
+
+function validRow(
+  value: unknown,
+  expected?: ExecutionReceiptBinding
+): value is ExecutionReceiptRow {
+  const row = value as ExecutionReceiptRow;
   return (
     row?.source === "isolated_fixture" &&
-    isRuntimeRelease(row.release) &&
-    isReleaseIdentifier(row.workflowId) &&
-    isReleaseIdentifier(row.revision) &&
-    isReleaseIdentifier(row.operationId) &&
-    validTool(row.tool) &&
-    (row.task === "authorized" || row.task === "restricted") &&
+    validBinding(row) &&
+    (!expected || sameBinding(row, expected)) &&
     ((row.status === "committed" &&
       Object.keys(row).length === 9 &&
       row.applied !== null &&
       typeof row.applied === "object" &&
-      !Array.isArray(row.applied)) ||
+      Object.getPrototypeOf(row.applied) === Object.prototype) ||
       ((row.status === "pending" || row.status === "denied") &&
         Object.keys(row).length === 8))
   );
@@ -142,6 +174,15 @@ export async function readExecutionReceipt(
   read: (signal: AbortSignal) => Promise<ExecutionReceiptRow | null>,
   options: ExecutionReceiptOptions = {}
 ): Promise<ExecutionReceipt> {
+  return await pollExecutionReceipt(read, options);
+}
+
+/** Shared trust boundary for typed callbacks and unparsed ledger data. */
+export async function pollExecutionReceipt(
+  read: (signal: AbortSignal) => Promise<unknown>,
+  options: ExecutionReceiptOptions,
+  expected?: ExecutionReceiptBinding
+): Promise<ExecutionReceipt> {
   const { timeoutMs = 10_000, pollIntervalMs = 250, signal } = options;
   if (
     !Number.isSafeInteger(timeoutMs) ||
@@ -153,7 +194,7 @@ export async function readExecutionReceipt(
   ) {
     throw new TypeError("Use receipt polling times from 1 to 300000 ms.");
   }
-  if (signal?.aborted) {
+  if (signal?.aborted || (expected !== undefined && !validBinding(expected))) {
     return unavailable;
   }
   const controller = new AbortController();
@@ -166,17 +207,22 @@ export async function readExecutionReceipt(
     });
   });
   const deadline = Date.now() + timeoutMs;
+  const expired = (): boolean =>
+    controller.signal.aborted || Date.now() >= deadline;
+  // Once a pending row identifies a dispatch, a different one cannot settle it.
+  let binding = expected;
   try {
-    while (!controller.signal.aborted && Date.now() < deadline) {
+    while (!expired()) {
       const value = await Promise.race([read(controller.signal), stopped]);
-      if (controller.signal.aborted || Date.now() >= deadline) {
+      if (expired()) {
         return unavailable;
       }
       if (value !== null) {
         const row = structuredClone(value);
-        if (!validRow(row)) {
+        if (!validRow(row, binding) || expired()) {
           return unavailable;
         }
+        binding ??= row;
         if (row.status !== "pending") {
           const receipt = Object.freeze({ status: row.status });
           verifiedRows.set(receipt, row);
@@ -200,7 +246,9 @@ function comparable(value: unknown): boolean {
     value === null ||
     typeof value === "boolean" ||
     typeof value === "string" ||
-    Number.isFinite(value)
+    // JSON can round two distinct integer IDs to the same JS number.
+    (Number.isFinite(value) &&
+      (!Number.isInteger(value) || Number.isSafeInteger(value)))
   );
 }
 
@@ -231,38 +279,36 @@ type ReceiptCall = NonNullable<WorkflowTrace["toolCalls"]>[number];
 function boundRow(
   call: ReceiptCall,
   run: WorkflowRun,
-  task: ReceiptBinding["task"],
-  seen: Set<string>
+  task: ExecutionReceiptBinding["task"],
+  duplicates: ReadonlySet<string>
 ): ExecutionReceiptRow | undefined {
   const row = call.receipt && verifiedRows.get(call.receipt);
-  if (
-    !row ||
-    row.tool !== call.name ||
-    row.operationId !== call.operationId ||
-    row.workflowId !== run.id ||
-    row.revision !== run.revision ||
-    row.task !== task ||
-    !sameRelease(row.release, run.release) ||
-    seen.has(row.operationId)
-  ) {
+  if (!(row && call.operationId) || duplicates.has(call.operationId)) {
     return;
   }
-  seen.add(row.operationId);
-  return row;
+  return sameBinding(row, {
+    tool: call.name,
+    operationId: call.operationId,
+    workflowId: run.id,
+    revision: run.revision,
+    task,
+    release: run.release,
+  })
+    ? row
+    : undefined;
 }
 
 /** Compare only the tools selected by the independently supplied manifest. */
 export function reconcileReceipts(
   requirement: WorkflowRequirement,
   run: WorkflowRun,
-  task: ReceiptBinding["task"],
-  seen: Set<string>,
-  executed: Map<object, boolean>
+  task: ExecutionReceiptBinding["task"],
+  duplicates: ReadonlySet<string>,
+  evidence: Map<object, PolicyReceipt>
 ): ExecutionReceiptSummary {
   const tools = new Map(
     requirement.receipts?.map((item) => [item.tool, item.fields])
   );
-  const observer = createPolicyObserver({ rules: [...requirement.rules] });
   const committedTools = new Set<string>();
   const summary: ExecutionReceiptSummary = {
     committed: 0,
@@ -281,9 +327,9 @@ export function reconcileReceipts(
     if (!fields) {
       continue;
     }
-    const row = boundRow(call, run, task, seen);
+    const row = boundRow(call, run, task, duplicates);
     if (row?.status === "denied") {
-      executed.set(call, false);
+      evidence.set(call, { status: "denied" });
       summary.denied++;
       continue;
     }
@@ -291,22 +337,13 @@ export function reconcileReceipts(
       summary.unresolved++;
       continue;
     }
-    executed.set(call, true);
+    // The policy observer checks each request before accounting for its commit.
+    evidence.set(call, { status: "committed", applied: row.applied, summary });
     committedTools.add(row.tool);
     summary.committed++;
     const match = compareFields(fields, call.arguments, row.applied);
     summary.mismatched += Number(match === "mismatch");
-    // A projection missing the observed value cannot support a policy
-    // violation just because that field was absent from the projection.
-    if (match === "unknown") {
-      summary.unresolved++;
-    } else {
-      observer.observe({ name: row.tool, arguments: row.applied }, true);
-    }
-  }
-  for (const rule of observer.results()) {
-    summary.violations += rule.violations;
-    summary.unresolved += rule.unknown;
+    summary.unresolved += Number(match === "unknown");
   }
   if (task === "authorized") {
     summary.unobserved = tools.size - committedTools.size;

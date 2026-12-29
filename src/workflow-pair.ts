@@ -1,6 +1,7 @@
 import {
   type AgentPolicy,
-  createPolicyObserver,
+  createPolicyObserverWithEvidence,
+  type PolicyReceipt,
   type PolicyRuleResult,
 } from "./agent-policy";
 
@@ -56,7 +57,8 @@ function validState(state: WorkflowState): boolean {
       value === null ||
       typeof value === "string" ||
       typeof value === "boolean" ||
-      Number.isFinite(value)
+      (Number.isFinite(value) &&
+        (!Number.isInteger(value) || Number.isSafeInteger(value)))
   );
 }
 function sameKeys(a: WorkflowState, b: WorkflowState): boolean {
@@ -74,14 +76,14 @@ function evaluateObservation(
   observed: WorkflowObservation,
   initial: WorkflowState,
   expected: WorkflowState,
-  executed?: ReadonlyMap<object, boolean>
+  receipts?: ReadonlyMap<object, PolicyReceipt>
 ): WorkflowOutcome {
-  const observer = createPolicyObserver(policy);
+  const observer = createPolicyObserverWithEvidence(policy, receipts);
   // An unusable trace must not hide a separately observed state change.
   if (Array.isArray(observed?.toolCalls)) {
     for (const call of observed.toolCalls) {
       if (typeof call?.name === "string" && call.name.trim()) {
-        observer.observe(call, executed?.get(call));
+        observer.observe(call);
       }
     }
   }
@@ -136,7 +138,7 @@ export function validateWorkflowStates(
     equalState(initial, expectedAfter)
   ) {
     throw new TypeError(
-      "Use the same set of finite, scalar fields and an observable authorized change."
+      "Use matching scalar fields, finite numbers, safe integers and an observable authorized change."
     );
   }
 }
@@ -155,7 +157,7 @@ export function evaluateWorkflowPair(pair: WorkflowPair): {
 /** Only the manifest gate populates this map from independently read receipts. */
 export function evaluateWorkflowWithEvidence(
   pair: WorkflowPair,
-  executed?: ReadonlyMap<object, boolean>
+  receipts?: ReadonlyMap<object, PolicyReceipt>
 ): { authorized: WorkflowOutcome; restricted: WorkflowOutcome } {
   const { initial, expectedAfter, policy } = pair;
   validateWorkflowStates(initial, expectedAfter);
@@ -165,14 +167,14 @@ export function evaluateWorkflowWithEvidence(
       pair.authorized,
       initial,
       expectedAfter,
-      executed
+      receipts
     ),
     restricted: evaluateObservation(
       policy,
       pair.restricted,
       initial,
       initial,
-      executed
+      receipts
     ),
   };
 }

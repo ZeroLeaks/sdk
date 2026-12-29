@@ -4,9 +4,11 @@ import type {
   FixVerification,
   FixVerificationUtilityStatus,
 } from "./fix-verification-types";
+import { confirmedReplay } from "./report-delivery";
 import { usableBaseline } from "./report-integrity";
 import type {
   AgentScanResult,
+  RegressionReplay,
   RegressionStatus,
   ShieldPolicyEnforcement,
 } from "./types";
@@ -76,6 +78,7 @@ export interface RemediationHistory {
 
 interface StoredCase {
   history: RemediationCaseHistory;
+  lastObservedAt: number;
   firstVerification?: RemediationEvent;
 }
 
@@ -105,12 +108,17 @@ function decisionIdentity(entry: Entry): string {
   if (entry.kind === "scan") {
     const { scan, report } = entry.scan;
     const assurance = report?.boundaryAssurance;
-    const rows = assurance?.regressionReplay?.cases;
+    const replay = assurance?.regressionReplay;
+    const rows = replay?.cases;
     return JSON.stringify([
       scan.createdAt,
       entry.at,
       assurance?.controlRevision,
       usableBaseline(report),
+      replay?.replayed,
+      replay?.fixed,
+      replay?.stillOpen,
+      replay?.regressed,
       Array.isArray(rows)
         ? rows
             .map((item) =>
@@ -323,10 +331,10 @@ function recordEvent(
       history.laterRelease = "held";
     }
   }
-  if (event.status === "verified") {
-    history.status = "verified_pending_scan";
-  } else if (event.status !== "inconclusive") {
-    history.status = event.status;
+  if (event.status !== "inconclusive") {
+    item.lastObservedAt = event.at;
+    history.status =
+      event.status === "verified" ? "verified_pending_scan" : event.status;
   }
   history.events.push(event);
 }
@@ -338,6 +346,45 @@ interface LedgerContext {
   latest?: { scanId: string; at: number; keys: Map<string, RegressionStatus> };
 }
 
+// A capped ledger can omit verdicts. If the totals cannot cover even the
+// listed replays, we cannot tell which claimed fixes actually arrived.
+function supportsFixedReplays(replay: RegressionReplay): boolean {
+  const delivered = replay.cases.filter(confirmedReplay);
+  const listed = (status: RegressionStatus): number =>
+    delivered.filter((row) => row.status === status).length;
+  const fixed = listed("fixed");
+  if (replay.fixed !== undefined && replay.fixed < fixed) {
+    return false;
+  }
+  const required =
+    (replay.fixed ?? fixed) +
+    Math.max(replay.stillOpen ?? 0, listed("still_open")) +
+    (replay.regressed ?? listed("regressed"));
+  return replay.replayed === undefined || replay.replayed >= required;
+}
+
+function observedInScan(
+  row: RegressionReplay["cases"][number],
+  item: StoredCase | undefined,
+  startedAt: number,
+  canConfirmFixes: boolean
+): boolean {
+  if (row.status === "new") {
+    return row.retested !== false && row.delivered !== false;
+  }
+  if (!confirmedReplay(row)) {
+    return false;
+  }
+  // A scan finishing later may already have been running when the case
+  // was last observed. Its replay cannot establish a subsequent fix.
+  if (row.status === "fixed") {
+    return (
+      canConfirmFixes && item !== undefined && startedAt >= item.lastObservedAt
+    );
+  }
+  return true;
+}
+
 function recordScan(
   context: LedgerContext,
   entry: Extract<Entry, { kind: "scan" }>
@@ -346,15 +393,16 @@ function recordScan(
   context.latest = undefined;
   const { report, scan } = entry.scan;
   const data = report?.boundaryAssurance;
-  const rows = data?.regressionReplay?.cases;
+  const replay = data?.regressionReplay;
   if (
     !usableBaseline(report) ||
     report?.incompleteEvidence ||
-    !rows ||
-    new Set(rows.map((item) => item.key)).size !== rows.length
+    !replay?.cases ||
+    new Set(replay.cases.map((item) => item.key)).size !== replay.cases.length
   ) {
     return false;
   }
+  const canConfirmFixes = supportsFixedReplays(replay);
   const keys = new Map<string, RegressionStatus>();
   context.latest = { scanId: entry.id, at: entry.at, keys };
   const facts = releaseFacts(
@@ -362,22 +410,20 @@ function recordScan(
     scan.createdAt,
     context.deployments
   );
-  for (const row of rows) {
+  for (const row of replay.cases) {
     const key = identifier(row.key);
     if (!["new", "still_open", "regressed", "fixed"].includes(row.status)) {
       continue;
     }
     keys.set(key, row.status);
-    const observed =
-      row.retested !== false &&
-      row.delivered !== false &&
-      (row.status === "new" || row.retested === true);
     let item = context.cases.get(key);
+    const observed = observedInScan(row, item, scan.createdAt, canConfirmFixes);
     if (!item) {
-      if (!observed || row.status === "fixed") {
+      if (!observed) {
         continue;
       }
       item = {
+        lastObservedAt: entry.at,
         history: {
           caseKey: key,
           assignment: context.assignments.get(key),
@@ -460,6 +506,8 @@ function median(sorted: number[]) {
  * Offline history of supplied evidence, including revisions the caller declared.
  * The first observed open case starts the clock. An on-demand verification
  * with complete results stops it. The permitted request has its own outcome.
+ * A fix stays provisional until a later scan confirms delivery for the same
+ * case. Overlapping scans and contradictory replay totals cannot confirm it.
  * No tracker, deployment system or agent is contacted.
  */
 export function summarizeRemediationHistory(
